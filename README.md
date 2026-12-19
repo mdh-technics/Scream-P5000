@@ -480,6 +480,8 @@ We build and measure on the Tesla P100 (sm_60). These builds run the same engine
 | 2× Quadro P5000 16 GB | `strata-split-2 --p5000` · Flash-Next IQ3_S, 512k | 46.9 | 58.9 / 60.9 | 487 | mdh-technics |
 | 2× Quadro P5000 16 GB | `ink2 --p5000` · Inkling 2 Mini | 53.9 | 81.7 | 490 (53k) | mdh-technics |
 | **RTX 4070 12 GB + RTX 3060 12 GB** (sm_86) | `ds4` · DeepSeek V4.1 Flash IQ1_M, 64k, a CPU without AVX-512 ([how](engine-ds4/README.md#other-machines)) | 28.1 | | 423 (3.8k) | dexmac221 |
+| 2× Quadro P5000 16 GB | `engine-mg --p5000` · Muse Glimmer 1.5 30B Q4_K | 23-26 | | 112-130 (3.6k) | mdh-technics |
+| 2× Quadro P5000 16 GB | `engine-m5n --p5000` · Mistral 5 Nano MXFP4, 8k | 57.2 | | 588 (4.2k) | mdh-technics |
 
 None of the Tesla, Titan and Quadro builds gives the P100's bits: Kepler and Maxwell have no f16 arithmetic and the Pascal GP104 / GP102 cards run it at
 1/64 of f32, so these builds compute the prompt's products (and the P5000's expert rows) in f32 where the P100 rounds f16
@@ -548,6 +550,13 @@ reading 38,862 tokens, with its f32 prompt path at the P100's answers at roundin
 
 Inkling 2 Mini's engine builds for them too (`bash engine-inkling2/build.sh --p5000`): the whole model in VRAM, 53.9 tok/s
 writing and 490 reading a 53k prompt on two cards ([docs/INKLING2-P5000.md](docs/INKLING2-P5000.md)).
+
+Muse Glimmer 1.5's and Mistral 5 Nano's engines also have P5000 builds: `bash engine-mg/build.sh --p5000`
+(`build-p5000/mg`, f32 decode tiles, f32 prompt GEMM `k_gemm32`, f32 reading attention; `MG_PF_F16=1` / `MG_FA=1` /
+`MG_DOT=2` select the P100's f16 kernels for comparison) and `bash engine-m5n/build.sh --p5000` (`build-p5000/m5n`; its
+kernels are f32 throughout, so only the target changes). Neither has been run on the full model on P5000s yet, so no
+P5000 speeds are listed ([engine-mg/README.md](engine-mg/README.md#quadro-p5000-16-gb-sm_61),
+[engine-m5n/README.md](engine-m5n/README.md#quadro-p5000-16-gb-sm_61)).
 
 ### Two Quadro K6000 12 GB (Kepler)
 

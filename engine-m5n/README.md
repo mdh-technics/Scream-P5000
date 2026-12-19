@@ -1,4 +1,4 @@
-# engine-m5n — Mistral 5 Nano on two Tesla P100
+# engine-m5n — Mistral 5 Nano on two Tesla P100 (and Quadro P5000)
 
 Our own engine for Mistral AI's **Mistral 5 Nano** preview (`NemoChonk-Nano-95B-A7B-Preview`: 95.2B parameters, 6.7B active,
 512 experts a MoE layer in MXFP4, gated-delta-product and MQA layers, three hyper-connection streams, a multi-token-prediction
@@ -297,7 +297,7 @@ numbers are in [docs/HISTORY.md](../docs/HISTORY.md#older-news).
 
 ## Requirements
 
-- Two Tesla P100 16 GB, CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), about **52 GB of free RAM** for the pinned experts
+- Two Tesla P100 16 GB (or two Quadro P5000 16 GB with `--p5000`, see below), CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), about **52 GB of free RAM** for the pinned experts
   (2 × 24.8 GB with the MTP head's) besides the model file's page cache. Our machine has 99 GiB. Conversations that wait take up to 8 GB more, as long as 6 GB stay free
   (`M5N_PARK_MIB=0`: none), pictures 1.8 GB from the first one on.
 - The model: ggml-org's `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` from `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` on
@@ -321,10 +321,41 @@ numbers are in [docs/HISTORY.md](../docs/HISTORY.md#older-news).
 - For the server and the checks: a llama.cpp that knows NemoChonk (`b8cf501a3` or newer) built as a library, and Python 3 with
   llama.cpp's `gguf-py`, `jinja2` and `numpy`.
 
+## Quadro P5000 16 GB (sm_61)
+
+```bash
+bash engine-m5n/build.sh --p5000               # -> engine-m5n/build-p5000/m5n (-arch=sm_61 -DM5N_ARCH=61)
+```
+
+The same sources build for two **Quadro P5000 16 GB** (Pascal GP104, sm_61) into `build-p5000/m5n` (cuBLAS linked). The
+m5n kernels already compute in f32 throughout: BF16, Q8_0 and MXFP4 weights are widened/decoded to f32, attention, GDP
+and the indexer keep their f16 K/V storage and convert to f32, and the dense prompt GEMMs use `cublasSgemm` (f32); there
+is no f16-arithmetic kernel or HFMA2 path to replace, so no source changes were needed for sm_61 and the P100 (sm_60)
+build is unchanged. All switches above apply unchanged. The build is sm_61 only and does not mix with the P100 build.
+
+**Full-model check (22 Dec 2026, two Quadro P5000 16 GB, 180 W a card, Q8_0 upload revision `f3fb9c7`).** Against
+llama.cpp on the CPU (a current build that knows NemoChonk):
+
+| Prompt | Tokens | KL mean | Same top-1 | Top-5 overlap |
+|---|---:|---:|---:|---:|
+| `a_en` | 20 | 0.00095 | 18/20 | 4.90 |
+| `b_prose` | 36 | 0.00077 | 35/36 | 4.94 |
+| `c_code` | 152 | 0.00027 | 151/152 | 4.89 |
+| `d_long` (one at a time) | 4,198 (last 64) | 0.00268 | 62/64 | 4.80 |
+| `d_long` (chunks of 2,048) | 4,198 (last 64) | 0.00256 | 61/64 | 4.80 |
+
+- Layer streams (`a_en`): cosine ≥ 0.988 on every block, final block 0.996-0.999.
+- Reading `d_long` (4,198 tokens, chunks of 2,048, layer-major groups of 4, cold from empty slots): **588.4 tok/s**
+  (7.13 s); chunk by chunk (`M5N_LM=1`): 481.7 tok/s (8.71 s); one token at a time: 57.2 tok/s (73.35 s). `M5N_LM=1`
+  and the default groups give bit-identical logits (`cmp`) on the last 64 positions.
+- Writing: 57.15 tok/s on code (128 tokens after the 152-token prompt); 52.35 tok/s after the 4,198-token prompt.
+- Load 33 s; 55.1 % / 52.2 % of the expert halves in VRAM slots at an 8k context (cards 0 / 1).
+
 ## Build
 
 ```bash
 bash engine-m5n/build.sh                       # -> engine-m5n/m5n (~1 minute; waits while free RAM is low)
+bash engine-m5n/build.sh --p5000               # -> engine-m5n/build-p5000/m5n (sm_61)
 ARCH=sm_61 bash engine-m5n/build.sh            # Titan Xp and other GP102 / GP104 cards ("Other cards" below)
 L=/path/to/llama.cpp
 g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/serve/m5n_tok engine-m5n/serve/m5n_tok.cpp \

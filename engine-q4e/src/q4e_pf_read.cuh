@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <type_traits>
 #ifdef Q4E_PF_CUBLAS
 #ifndef Q4E_TITAN
 #error "Q4E_PF_CUBLAS is for the f32 prompt path only (Q4E_TITAN: sm_52, sm_61 Titan Xp, sm_35); build with CUBLAS=1 and one of those ARCH"
@@ -186,9 +187,27 @@ T* dmal(size_t n, const char* who = __builtin_FUNCTION()) {
     return p;
 }
 
+#if Q4E_F32
+// Q4E_PF_DP4A=1: the sm_61 prompt-path products with int8 activations (q8 per 32 values) and native DP4A instead of f32
+// activations and FMAs (lossy; default off).  =2: only the expert products (MoeGU/MoeDown), Dense8/HcUp stay f32.  Only the
+// 32-token-tile shapes (all the P5000 production shapes except the 64-slot expert tile) have a DP4A kernel; others stay f32.
+inline int pf_dp4a_mode() {
+    static const int v = [] { const char* e = std::getenv("Q4E_PF_DP4A"); return e ? std::atoi(e) : 0; }();
+    return v;
+}
+#endif
 template <class P, int NT, int RG, int RL, int TL>
 void run_gemm(const P& p, dim3 g, cudaStream_t st) {
 #if Q4E_F32
+    constexpr int BT = (NT / RG) * TL;
+    if constexpr (BT == 32) {
+        const int dm = pf_dp4a_mode();
+        constexpr bool dense_prod = std::is_same<P, Dense8>::value || std::is_same<P, HcUp>::value;
+        if (dm && (dm != 2 || !dense_prod)) {
+            k_gemm32_dp4a<P, NT, RG, RL, TL><<<g, NT, 0, st>>>(p);
+            return;
+        }
+    }
     k_gemm32<P, NT, RG, RL, TL><<<g, NT, 0, st>>>(p);   // f32 (GP104's FP16 is 1/64 of its f32)
 #else
 #ifdef Q4E_TITAN
@@ -395,8 +414,8 @@ inline void dense8(const Mat& m, int M, int K, int splits, const __half* X, int 
     if (dense8_g3(m, p, splits, st)) return;
 #endif
 #if Q4E_F32
-    (void) cfg;   // the f32 build's one dense tile: 128 rows x 32 tokens
-    run_gemm<Dense8, 128, 16, 8, 4>(p, dim3(cdiv(M, 128), cdiv(T, 32), splits), st);
+    (void) cfg;   // the f32 build's one dense tile: 256 threads, 128 rows x 32 tokens
+    run_gemm<Dense8, 256, 32, 4, 4>(p, dim3(cdiv(M, 128), cdiv(T, 32), splits), st);
 #else
     if (cfg == 1) run_gemm<Dense8, 128, 16, 8, 8>(p, dim3(cdiv(M, 128), cdiv(T, 64), splits), st);
     else if (cfg == 2) run_gemm<Dense8, 128, 8, 8, 4>(p, dim3(cdiv(M, 64), cdiv(T, 64), splits), st);
@@ -609,9 +628,10 @@ struct Chunk {
         k_pf_inject<<<cdiv(T, 2), 256, 0, b.st>>>(di.q8, di.q8d, b.res, norm, b.rs, b.li, T);
         k_pf_lo<<<T, LR, 0, b.st>>>(b.lip, (size_t) T * LR, b.li, b.lo);
         const HcUp p{up.q8, up.q8d, b.lo, T, LR, b.res, b.rs, norm, b.mixed, b.mixed_h};
-        // P100: tiles of 64 x 64 (5 Dec, 2,048 tokens: 1.259 ms against 1.353 with 128 x 64; the same sums); P5000: 128 x 32 f32
+        // P100: tiles of 64 x 64 (5 Dec, 2,048 tokens: 1.259 ms against 1.353 with 128 x 64; the same sums); P5000: 256 threads,
+        // 128 x 32 f32
 #if Q4E_F32
-        run_gemm<HcUp, 128, 16, 8, 4>(p, dim3(D / 128, cdiv(T, 32)), b.st);
+        run_gemm<HcUp, 256, 32, 4, 4>(p, dim3(D / 128, cdiv(T, 32)), b.st);
 #else
 #ifdef Q4E_G3
         if (hcup_g3(up, p, b.st)) return;
@@ -817,22 +837,42 @@ struct Chunk {
         k_pf_moe_scan<<<1, NEXP, 0, b.st>>>(b.cnt, b.off, b.tiles, b.ntiles, g_mbt);
         k_pf_moe_list<<<NEXP, 256, 0, b.st>>>(b.sel, 8 * T, b.off, b.list);
     }
-    // Q4E_PF_TSKIP=1 (6 Dec, off by default; the same bits): in an expert's tile the token groups with no slot leave the products
-    // out. Half a chunk's 8 T slots over 256 experts make about as many last tiles as full ones (T 1,024: 32 slots an expert), and
-    // each cost a whole tile. Whole warps drop out: 8 slots a warp in tiles of 32, 4 in tiles of 16, 16 in tiles of 64
+    // Q4E_PF_TSKIP (6 Dec): in an expert's tile the token groups with no slot leave the products out (the same written values).
+    // Off by default on P100/M40 (Q4E_PF_TSKIP=1 turns it on); the P5000 f32 tiles are built for it: on by default for the
+    // 256-thread shapes (Q4E_PF_TSKIP=0 turns it off), off for the 128-thread shapes unless =1. Half a chunk's 8 T slots over 256
+    // experts make about as many last tiles as full ones (T 1,024: 32 slots an expert), and each cost a whole tile. Whole warps
+    // drop out: 8 slots a warp in tiles of 32, 4 in tiles of 16, 16 in tiles of 64
     static int tskip() {
         static const int v = [] { const char* e = std::getenv("Q4E_PF_TSKIP"); return e && std::atoi(e) == 1 ? 1 : 0; }();
         return v;
     }
-    // tiles of g_mbt slots: 32 (128 threads, 128 weight rows x 32 slots), 16 (128 threads, 256 rows x 16 slots) or 64 (64 rows x 64)
+#if Q4E_F32
+    static int tskip32() {
+        static const int v = [] { const char* e = std::getenv("Q4E_PF_TSKIP"); return e ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
+        return v;
+    }
+    // gate|up: up to this chunk length the sparse 32-slot tiles win with the 256-thread shape (128 rows x 32 slots, 16 sums a
+    // thread; T 512: 22 % faster, T 768: 7 % faster, T 1,024: 3 % slower, T 2,048: 13 % slower against 128 threads x 32 sums);
+    // longer chunks keep 128 threads x 32 sums
+    static constexpr int gu256_maxt = 768;
+#endif
+    // tiles of g_mbt slots: 32 (P5000: 256 threads, 128 weight rows x 32 slots; P100/M40: 128 threads), 16 (128 threads, 256 rows
+    // x 16 slots) or 64 (128 threads, 64 rows x 64 slots)
     static void gu(Bufs& b, const Layer& L, int T) {
+#if Q4E_F32
+        const int ts = tskip32();
+        const bool gu256 = g_mbt != 64 && T <= gu256_maxt;
+        const MoeTiles mt{b.list, b.tiles, b.ntiles, ts >= 0 ? ts : (gu256 ? 1 : 0)};
+#else
         const MoeTiles mt{b.list, b.tiles, b.ntiles, tskip()};
+#endif
         const int maxt = 8 * T / g_mbt + NEXP;
         kq_dispatch(L.gu_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeGU<TY> p{L.gate_e, L.up_e, L.gu_rb, L.gu_eb, mt, b.mixed_h, N, b.h, g_hscale};
 #if Q4E_F32
             if (g_mbt == 64) run_gemm<MoeGU<TY>, 128, 8, 8, 4>(p, dim3(maxt, 2 * FFH / 64), b.st);   // 64 rows x 64 slots
+            else if (gu256) run_gemm<MoeGU<TY>, 256, 16, 8, 2>(p, dim3(maxt, FFH / 64), b.st);   // 256 threads, 128 rows x 32 slots
             else run_gemm<MoeGU<TY>, 128, 16, 8, 4>(p, dim3(maxt, FFH / 64), b.st);   // 128 rows x 32 slots (g_mbt 16 is clamped to 32)
 #else
 #ifdef Q4E_TITAN
@@ -854,14 +894,20 @@ struct Chunk {
         });
     }
     static void down(Bufs& b, const Layer& L, int T) {
+#if Q4E_F32
+        const int ts = tskip32();
+        const bool down256 = g_mbt != 64;
+        const MoeTiles mt{b.list, b.tiles, b.ntiles, ts >= 0 ? ts : (down256 ? 1 : 0)};
+#else
         const MoeTiles mt{b.list, b.tiles, b.ntiles, tskip()};
+#endif
         const int maxt = 8 * T / g_mbt + NEXP;
         kq_dispatch(L.d_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeDown<TY> p{L.down_e, L.d_rb, L.d_eb, mt, b.h, b.wsel, b.ye, 1.f / g_hscale, FFH};
 #if Q4E_F32
             if (g_mbt == 64) run_gemm<MoeDown<TY>, 128, 8, 8, 4>(p, dim3(maxt, N / 64), b.st);
-            else run_gemm<MoeDown<TY>, 128, 16, 8, 4>(p, dim3(maxt, N / 128), b.st);
+            else run_gemm<MoeDown<TY>, 256, 32, 4, 4>(p, dim3(maxt, N / 128), b.st);   // 256 threads, 128 rows x 32 slots
 #else
 #ifdef Q4E_TITAN
             const int tsh = titan_pf32() ? titan_moe_shape() : 0;   // Q4E_PF32_MOE

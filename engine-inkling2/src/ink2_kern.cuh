@@ -43,6 +43,52 @@ struct Mat {
     const int8_t* q = nullptr;
 };
 
+// INK2_DP4A=1 (default off, lossy): dense Q8S GEMVs quantize a lane's 16 activations to int8 with their own f32 scale and use
+// native DP4A on sm_61 (4 byte products an instruction). The DP kernels' f32 branch is what an older arch compiles (same bits).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#define INK2_DP4A_NATIVE 1
+#else
+#define INK2_DP4A_NATIVE 0
+#endif
+__device__ __forceinline__ int ink2_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+&r"(c) : "r"(a), "r"(b));
+    return c;
+#else
+    return c + (int) (signed char) (a & 255) * (int) (signed char) (b & 255) +
+           (int) (signed char) ((a >> 8) & 255) * (int) (signed char) ((b >> 8) & 255) +
+           (int) (signed char) ((a >> 16) & 255) * (int) (signed char) ((b >> 16) & 255) +
+           (int) (signed char) ((a >> 24) & 255) * (int) (signed char) ((b >> 24) & 255);
+#endif
+}
+// 16 f32 values in q order -> 4 packed signed int8 words and the scale dx = amax / 127
+__device__ __forceinline__ void ink2_q8_16(const float4 x0, const float4 x1, const float4 x2, const float4 x3, uint32_t (&q)[4], float& dx) {
+    const float a0 = fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x0.z), fabsf(x0.w)));
+    const float a1 = fmaxf(fmaxf(fabsf(x1.x), fabsf(x1.y)), fmaxf(fabsf(x1.z), fabsf(x1.w)));
+    const float a2 = fmaxf(fmaxf(fabsf(x2.x), fabsf(x2.y)), fmaxf(fabsf(x2.z), fabsf(x2.w)));
+    const float a3 = fmaxf(fmaxf(fabsf(x3.x), fabsf(x3.y)), fmaxf(fabsf(x3.z), fabsf(x3.w)));
+    const float amax = fmaxf(fmaxf(a0, a1), fmaxf(a2, a3));
+    dx = amax * (1.0f / 127.0f);
+    const float inv = amax > 0.0f ? 1.0f / dx : 0.0f;
+    auto word = [inv](const float a, const float b, const float c, const float d) -> uint32_t {
+        return (uint32_t(__float2int_rn(a * inv)) & 255u) | ((uint32_t(__float2int_rn(b * inv)) & 255u) << 8) |
+               ((uint32_t(__float2int_rn(c * inv)) & 255u) << 16) | ((uint32_t(__float2int_rn(d * inv)) & 255u) << 24);
+    };
+    q[0] = word(x0.x, x0.y, x0.z, x0.w);
+    q[1] = word(x1.x, x1.y, x1.z, x1.w);
+    q[2] = word(x2.x, x2.y, x2.z, x2.w);
+    q[3] = word(x3.x, x3.y, x3.z, x3.w);
+}
+// int8 dot of 16 values: four signed byte products a DP4A instruction
+__device__ __forceinline__ float ink2_dot4(const int4 w, const uint32_t (&q)[4]) {
+    int s = 0;
+    s = ink2_dp4a(w.x, int(q[0]), s);
+    s = ink2_dp4a(w.y, int(q[1]), s);
+    s = ink2_dp4a(w.z, int(q[2]), s);
+    s = ink2_dp4a(w.w, int(q[3]), s);
+    return float(s);
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
@@ -930,11 +976,20 @@ struct Segs {
     float* dst[8];
 };
 __device__ __forceinline__ void seg_store(const Segs& S, int r, float v) {
-    int i = 0;
-    while (i + 1 < S.n && r >= S.r0[i + 1]) ++i;
-    S.dst[i][r - S.r0[i]] = v;
+    // static indices only: a dynamic index into the by-value kernel parameter made nvcc copy Segs to local memory (STACK:104)
+    const int n = S.n;
+    int r0 = S.r0[0];
+    float* d = S.dst[0];
+#pragma unroll
+    for (int j = 1; j < 8; ++j) {
+        if (j < n && r >= S.r0[j]) {
+            r0 = S.r0[j];
+            d = S.dst[j];
+        }
+    }
+    d[r - r0] = v;
 }
-template <int WPB = 8>   // p49: WPB warps a block (4 rows each); S is the launcher's, from 32-row blocks
+template <int WPB = 8, int DP = 0>   // p49: WPB warps a block (4 rows each); S is the launcher's, from 32-row blocks
 __global__ void __launch_bounds__(32 * WPB) k_gemv8_t1(const int8_t* __restrict__ q, const __half* __restrict__ d, int rows, int cols,
                                                    const float* __restrict__ x, Segs segs, int S) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, rb = blockIdx.x * (WPB * G1_R), r0 = rb + warp * G1_R;
@@ -945,16 +1000,30 @@ __global__ void __launch_bounds__(32 * WPB) k_gemv8_t1(const int8_t* __restrict_
         if (c >= cols) continue;
         const float4 x0 = __ldg((const float4*) (x + c)), x1 = __ldg((const float4*) (x + c + 4)), x2 = __ldg((const float4*) (x + c + 8)),
                      x3 = __ldg((const float4*) (x + c + 12));
+        if constexpr (DP && INK2_DP4A_NATIVE) {
+            uint32_t qx[4];
+            float dx;
+            ink2_q8_16(x0, x1, x2, x3, qx, dx);
 #pragma unroll
-        for (int a = 0; a < G1_R; ++a) {
-            const int r = r0 + a;
-            if (r >= rows) break;
-            const int4 w4 = __ldg((const int4*) (q + (size_t) r * cols + c));
-            const float sc = __half2float(d[(size_t) r * (cols / 32) + c / 32]);
-            const int8_t* w = (const int8_t*) &w4;
-            const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
-                            w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
-            acc[a] += sc * v;
+            for (int a = 0; a < G1_R; ++a) {
+                const int r = r0 + a;
+                if (r >= rows) break;
+                const int4 w4 = __ldg((const int4*) (q + (size_t) r * cols + c));
+                const float sc = __half2float(d[(size_t) r * (cols / 32) + c / 32]);
+                acc[a] += (sc * dx) * ink2_dot4(w4, qx);
+            }
+        } else {
+#pragma unroll
+            for (int a = 0; a < G1_R; ++a) {
+                const int r = r0 + a;
+                if (r >= rows) break;
+                const int4 w4 = __ldg((const int4*) (q + (size_t) r * cols + c));
+                const float sc = __half2float(d[(size_t) r * (cols / 32) + c / 32]);
+                const int8_t* w = (const int8_t*) &w4;
+                const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
+                                w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
+                acc[a] += sc * v;
+            }
         }
     }
 #pragma unroll
@@ -986,7 +1055,7 @@ __global__ void __launch_bounds__(32 * WPB) k_gemv8_t1(const int8_t* __restrict_
 // p53: k_gemv8_t1's sums with RPW rows a warp and all S column parts of a row in that warp (INK2_G1W): part s's chunks as in
 // k_gemv8_t1 (lane l the 16 columns ch * 512 + 16 l, the same expression, acc += sc * v), warp_sum per part, the parts added in
 // order from 0 (k_gemv8_t1's last block); S = 1 stores the warp's sum as it is. 8 warps a block
-template <int RPW>
+template <int RPW, int DP = 0>
 __global__ void __launch_bounds__(256) k_gemv8_t1w(const int8_t* __restrict__ q, const __half* __restrict__ d, int rows, int cols,
                                                     const float* __restrict__ x, Segs segs, int S) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r0 = (blockIdx.x * 8 + warp) * RPW;
@@ -1003,16 +1072,30 @@ __global__ void __launch_bounds__(256) k_gemv8_t1w(const int8_t* __restrict__ q,
             if (c >= cols) continue;
             const float4 x0 = __ldg((const float4*) (x + c)), x1 = __ldg((const float4*) (x + c + 4)), x2 = __ldg((const float4*) (x + c + 8)),
                          x3 = __ldg((const float4*) (x + c + 12));
+            if constexpr (DP && INK2_DP4A_NATIVE) {
+                uint32_t qx[4];
+                float dx;
+                ink2_q8_16(x0, x1, x2, x3, qx, dx);
 #pragma unroll
-            for (int a = 0; a < RPW; ++a) {
-                const int r = r0 + a;
-                if (r >= rows) break;
-                const int4 w4 = __ldg((const int4*) (q + (size_t) r * cols + c));
-                const float sc = __half2float(d[(size_t) r * (cols / 32) + c / 32]);
-                const int8_t* w = (const int8_t*) &w4;
-                const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
-                                w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
-                acc[a] += sc * v;
+                for (int a = 0; a < RPW; ++a) {
+                    const int r = r0 + a;
+                    if (r >= rows) break;
+                    const int4 w4 = __ldg((const int4*) (q + (size_t) r * cols + c));
+                    const float sc = __half2float(d[(size_t) r * (cols / 32) + c / 32]);
+                    acc[a] += (sc * dx) * ink2_dot4(w4, qx);
+                }
+            } else {
+#pragma unroll
+                for (int a = 0; a < RPW; ++a) {
+                    const int r = r0 + a;
+                    if (r >= rows) break;
+                    const int4 w4 = __ldg((const int4*) (q + (size_t) r * cols + c));
+                    const float sc = __half2float(d[(size_t) r * (cols / 32) + c / 32]);
+                    const int8_t* w = (const int8_t*) &w4;
+                    const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
+                                    w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
+                    acc[a] += sc * v;
+                }
             }
         }
 #pragma unroll
@@ -2361,6 +2444,21 @@ struct SegsT {
     int r0[8], ld[8];
     float* dst[8];
 };
+// SegsT's store, static indices only (as seg_store): a dynamic index into the by-value parameter copies it to local memory
+__device__ __forceinline__ void seg_storeT(const SegsT& S, int r, int t, float v) {
+    const int n = S.n;
+    int r0 = S.r0[0], ld = S.ld[0];
+    float* d = S.dst[0];
+#pragma unroll
+    for (int j = 1; j < 8; ++j) {
+        if (j < n && r >= S.r0[j]) {
+            r0 = S.r0[j];
+            ld = S.ld[j];
+            d = S.dst[j];
+        }
+    }
+    d[(size_t) t * ld + (r - r0)] = v;
+}
 __global__ void __launch_bounds__(256) k_gemv8_seg(const int8_t* __restrict__ q, const __half* __restrict__ d, int rows, int cols, const float* x,
                                                    int ldx, SegsT sg, int T) {
     extern __shared__ float xs[];   // [T][16][32]
@@ -2403,13 +2501,11 @@ __global__ void __launch_bounds__(256) k_gemv8_seg(const int8_t* __restrict__ q,
 #pragma unroll
     for (int a = 0; a < GW_R; ++a) {
         const int r = r0 + a;
-        int si = 0;
-        while (si + 1 < sg.n && r >= sg.r0[si + 1]) ++si;
 #pragma unroll
         for (int t = 0; t < MAXT; ++t) {
             if (t >= T) break;
             const float s = warp_sum(acc[a][t]);
-            if (lane == 0 && r < rows) sg.dst[si][(size_t) t * sg.ld[si] + (r - sg.r0[si])] = s;
+            if (lane == 0 && r < rows) seg_storeT(sg, r, t, s);
         }
     }
 }
@@ -2640,7 +2736,7 @@ __global__ void __launch_bounds__(256) k_ctrl_downT(const float* __restrict__ W,
 // p9: k_gemv8_t1T with T known at compile time: acc[G1_R][TT] instead of [MAXT] (p6e's convert-once spilled with 64 accumulators),
 // the 16 weights of each row converted once per chunk and used by every row t. Same rows a block, same split S, the same products
 // in the same order as k_gemv8_t1: the bits of single tokens
-template <int TT>
+template <int TT, int DP = 0>
 __global__ void __launch_bounds__(256) k_gemv8_t1TT(const int8_t* __restrict__ q, const __half* __restrict__ d, int rows, int cols,
                                                      const float* __restrict__ x, int ldx, SegsT segs, int S) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, rb = blockIdx.x * G1_BR, r0 = rb + warp * G1_R;
@@ -2653,35 +2749,52 @@ __global__ void __launch_bounds__(256) k_gemv8_t1TT(const int8_t* __restrict__ q
     for (int ch = ch0; ch < ch1; ++ch) {
         const int c = ch * 512 + lane * 16;
         if (c >= cols) continue;
-        float wf[G1_R][16], sc[G1_R];
-#pragma unroll
-        for (int a = 0; a < G1_R; ++a) {
-            const int r = r0 + a;
-            const int4 w4 = r < rows ? __ldg((const int4*) (q + (size_t) r * cols + c)) : make_int4(0, 0, 0, 0);
-            sc[a] = r < rows ? __half2float(d[(size_t) r * (cols / 32) + c / 32]) : 0.0f;
-            const int8_t* w = (const int8_t*) &w4;
-#pragma unroll
-            for (int j = 0; j < 16; ++j) wf[a][j] = (float) w[j];
-        }
-#pragma unroll
-        for (int t = 0; t < TT; ++t) {
-            const float* xt = x + (size_t) t * ldx;
-            const float4 x0 = __ldg((const float4*) (xt + c)), x1 = __ldg((const float4*) (xt + c + 4)), x2 = __ldg((const float4*) (xt + c + 8)),
-                         x3 = __ldg((const float4*) (xt + c + 12));
+        if constexpr (DP && INK2_DP4A_NATIVE) {
+            int4 w4[G1_R];
+            float sc[G1_R];
 #pragma unroll
             for (int a = 0; a < G1_R; ++a) {
-                const float* w = wf[a];
-                const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
-                                w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
-                acc[a][t] += sc[a] * v;
+                const int r = r0 + a;
+                w4[a] = r < rows ? __ldg((const int4*) (q + (size_t) r * cols + c)) : make_int4(0, 0, 0, 0);
+                sc[a] = r < rows ? __half2float(d[(size_t) r * (cols / 32) + c / 32]) : 0.0f;
+            }
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                const float* xt = x + (size_t) t * ldx;
+                const float4 x0 = __ldg((const float4*) (xt + c)), x1 = __ldg((const float4*) (xt + c + 4)), x2 = __ldg((const float4*) (xt + c + 8)),
+                             x3 = __ldg((const float4*) (xt + c + 12));
+                uint32_t qx[4];
+                float dx;
+                ink2_q8_16(x0, x1, x2, x3, qx, dx);
+#pragma unroll
+                for (int a = 0; a < G1_R; ++a) acc[a][t] += (sc[a] * dx) * ink2_dot4(w4[a], qx);
+            }
+        } else {
+            float wf[G1_R][16], sc[G1_R];
+#pragma unroll
+            for (int a = 0; a < G1_R; ++a) {
+                const int r = r0 + a;
+                const int4 w4 = r < rows ? __ldg((const int4*) (q + (size_t) r * cols + c)) : make_int4(0, 0, 0, 0);
+                sc[a] = r < rows ? __half2float(d[(size_t) r * (cols / 32) + c / 32]) : 0.0f;
+                const int8_t* w = (const int8_t*) &w4;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) wf[a][j] = (float) w[j];
+            }
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                const float* xt = x + (size_t) t * ldx;
+                const float4 x0 = __ldg((const float4*) (xt + c)), x1 = __ldg((const float4*) (xt + c + 4)), x2 = __ldg((const float4*) (xt + c + 8)),
+                             x3 = __ldg((const float4*) (xt + c + 12));
+#pragma unroll
+                for (int a = 0; a < G1_R; ++a) {
+                    const float* w = wf[a];
+                    const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
+                                    w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
+                    acc[a][t] += sc[a] * v;
+                }
             }
         }
     }
-    auto store = [&](int r, int t, float v) {
-        int i = 0;
-        while (i + 1 < segs.n && r >= segs.r0[i + 1]) ++i;
-        segs.dst[i][(size_t) t * segs.ld[i] + (r - segs.r0[i])] = v;
-    };
 #pragma unroll
     for (int a = 0; a < G1_R; ++a) {
         const int r = r0 + a;
@@ -2689,7 +2802,7 @@ __global__ void __launch_bounds__(256) k_gemv8_t1TT(const int8_t* __restrict__ q
         for (int t = 0; t < TT; ++t) {
             const float v = warp_sum(acc[a][t]);
             if (lane == 0 && r < rows) {
-                if (S == 1) store(r, t, v);
+                if (S == 1) seg_storeT(segs, r, t, v);
                 else g_part[((size_t) s * TT + t) * rows + r] = v;
             }
         }
@@ -2707,13 +2820,14 @@ __global__ void __launch_bounds__(256) k_gemv8_t1TT(const int8_t* __restrict__ q
         if (r >= rows) continue;
         float v = 0;
         for (int kk = 0; kk < S; ++kk) v += ((volatile float*) g_part)[((size_t) kk * TT + t) * rows + r];
-        store(r, t, v);
+        seg_storeT(segs, r, t, v);
     }
     if (threadIdx.x == 0) g_g1_cnt[blockIdx.x] = 0;
 }
 
 // p6c: k_gemv8_t1 for T rows: every row's sum exactly as k_gemv8_t1 makes it (the same column parts S, the same lanes, the same order),
 // so a window gives the bits of single tokens; outputs by segments with a row length each ([T][ld])
+template <int DP = 0>
 __global__ void __launch_bounds__(256) k_gemv8_t1T(const int8_t* __restrict__ q, const __half* __restrict__ d, int rows, int cols,
                                                     const float* __restrict__ x, int ldx, SegsT segs, int S, int T) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, rb = blockIdx.x * G1_BR, r0 = rb + warp * G1_R;
@@ -2740,20 +2854,23 @@ __global__ void __launch_bounds__(256) k_gemv8_t1T(const int8_t* __restrict__ q,
             const float* xt = x + (size_t) t * ldx;
             const float4 x0 = __ldg((const float4*) (xt + c)), x1 = __ldg((const float4*) (xt + c + 4)), x2 = __ldg((const float4*) (xt + c + 8)),
                          x3 = __ldg((const float4*) (xt + c + 12));
+            if constexpr (DP && INK2_DP4A_NATIVE) {
+                uint32_t qx[4];
+                float dx;
+                ink2_q8_16(x0, x1, x2, x3, qx, dx);
 #pragma unroll
-            for (int a = 0; a < G1_R; ++a) {
-                const int8_t* w = (const int8_t*) &w4[a];
-                const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
-                                w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
-                acc[a][t] += sc[a] * v;
+                for (int a = 0; a < G1_R; ++a) acc[a][t] += (sc[a] * dx) * ink2_dot4(w4[a], qx);
+            } else {
+#pragma unroll
+                for (int a = 0; a < G1_R; ++a) {
+                    const int8_t* w = (const int8_t*) &w4[a];
+                    const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
+                                    w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
+                    acc[a][t] += sc[a] * v;
+                }
             }
         }
     }
-    auto store = [&](int r, int t, float v) {
-        int i = 0;
-        while (i + 1 < segs.n && r >= segs.r0[i + 1]) ++i;
-        segs.dst[i][(size_t) t * segs.ld[i] + (r - segs.r0[i])] = v;
-    };
 #pragma unroll
     for (int a = 0; a < G1_R; ++a) {
         const int r = r0 + a;
@@ -2762,7 +2879,7 @@ __global__ void __launch_bounds__(256) k_gemv8_t1T(const int8_t* __restrict__ q,
             if (t >= T) break;
             const float v = warp_sum(acc[a][t]);
             if (lane == 0 && r < rows) {
-                if (S == 1) store(r, t, v);
+                if (S == 1) seg_storeT(segs, r, t, v);
                 else g_part[((size_t) s * T + t) * rows + r] = v;
             }
         }
@@ -2780,7 +2897,7 @@ __global__ void __launch_bounds__(256) k_gemv8_t1T(const int8_t* __restrict__ q,
         if (r >= rows) continue;
         float v = 0;
         for (int kk = 0; kk < S; ++kk) v += ((volatile float*) g_part)[((size_t) kk * T + t) * rows + r];
-        store(r, t, v);
+        seg_storeT(segs, r, t, v);
     }
     if (threadIdx.x == 0) g_g1_cnt[blockIdx.x] = 0;
 }

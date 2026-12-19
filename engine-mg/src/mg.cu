@@ -449,7 +449,12 @@ struct Engine {
     // round 3: DT 2, f16 products, on all five: 42.7 -> ~47 tok/s at 125 W (49.3 at 185 W); KL against
     // llama.cpp as f32 (0.00092 / 0.00090 on 18 tokens, 0.00305 / 0.00304 on 24, 0.00133 / 0.0013 3.6k deep), the same 128 + 128 + 64 tokens.
     // MG_DOT=1: the f32 dots (DT 1) with these tiles; the f32 tiles were 16,2 / 8,4 / 32,4 / 32,4 / 32,8
+    // sm_61 (MG_F32): GP104's f16 arithmetic runs at 1/64 of f32, so the defaults are those f32 tiles and dots (DT 1).
+#if MG_F32
+    MvCfg cq{16, 2, 1}, co{8, 4, 1}, cg{32, 4, 1}, cd{32, 4, 1}, ch{32, 8, 1};
+#else
     MvCfg cq{8, 4, 2}, co{16, 4, 2}, cg{32, 4, 2}, cd{16, 4, 2}, ch{8, 4, 2};
+#endif
     static void cfg_env(const char* k, MvCfg& c) {
         if (const char* v = env(k)) std::sscanf(v, "%d,%d,%d", &c.wpb, &c.rpw, &c.dt);
     }
@@ -664,7 +669,7 @@ struct Engine {
             else k_attn_part<1><<<dim3(S, 1), AT, 0, K.st>>>(K.qkvg, QKVG, 1, L.K, L.V, L.cap, pos0, window, S, scale, K.apart, dtok);
             k_attn_comb<<<dim3(1, QHC), HD, 0, K.st>>>(K.apart, S, K.qkvg, QKVG, K.o, nullptr);
         } else {
-            if (fa) {   // MG_FA (default 3): the FlashAttention-style f16 kernels, gate included
+            if (fa) {   // MG_FA (default 3; 0 on sm_61): the FlashAttention-style f16 kernels, gate included
                 fa_launch(fa, K.qkvg, QKVG, T, L.K, L.V, L.cap, pos0, window, scale, K.o16, K.st);
                 return;
             }
@@ -851,7 +856,14 @@ struct Engine {
     // MG_GRAPH=1: one token = one CUDA graph a card (captured at the first); off: no gain measured (20 Dec: 44.79 vs 44.74 tok/s)
     int graphs = env("MG_GRAPH") ? std::atoi(env("MG_GRAPH")) : 0;
     int ahg = env("MG_AHG") ? std::atoi(env("MG_AHG")) : 4;   // writing's attention: the 16 heads in 1, 2 or 4 groups of blocks (20 Dec evening, the same bits)
-    int fa = env("MG_FA") ? std::atoi(env("MG_FA")) : 3;   // reading's attention: 3 k_fa2 (fa_launch, 22 Dec), 1 k_fa (f16, 20 Dec), 0 k_attn_part<2> + k_attn_comb (f32)
+    // reading's attention: 3 k_fa2 (fa_launch, 22 Dec), 2 k_fa2 without the one-head blocks, 1 k_fa (f16, 20 Dec),
+    // 0 k_attn_part<2> + k_attn_comb (f32). On sm_61 the f16 kernels run at 1/64 rate, so the default there is 0;
+    // MG_FA=1 still selects k_fa for comparison.
+#if MG_F32
+    int fa = env("MG_FA") ? std::atoi(env("MG_FA")) : 0;
+#else
+    int fa = env("MG_FA") ? std::atoi(env("MG_FA")) : 3;
+#endif
     void forward(int c, int pos0, int T, int need = -1) {
         Card& K = M.cards[c];
         CK(cudaSetDevice(c));

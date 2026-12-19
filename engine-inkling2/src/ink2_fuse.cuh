@@ -191,6 +191,7 @@ struct GPartsT {
     GPart p[3];
     SegsT sg[3];
 };
+template <int DP = 0>
 __global__ void __launch_bounds__(256) k_gemv8_p1(GParts1 A) {
     __shared__ bool last;
     int pi = 0;
@@ -208,16 +209,30 @@ __global__ void __launch_bounds__(256) k_gemv8_p1(GParts1 A) {
         if (c >= cols) continue;
         const float4 x0 = __ldg((const float4*) (x + c)), x1 = __ldg((const float4*) (x + c + 4)), x2 = __ldg((const float4*) (x + c + 8)),
                      x3 = __ldg((const float4*) (x + c + 12));
+        if constexpr (DP && INK2_DP4A_NATIVE) {
+            uint32_t qx[4];
+            float dx;
+            ink2_q8_16(x0, x1, x2, x3, qx, dx);
 #pragma unroll
-        for (int a = 0; a < G1_R; ++a) {
-            const int r = r0 + a;
-            if (r >= rows) break;
-            const int4 w4 = __ldg((const int4*) (q + (size_t) r * cols + c));
-            const float sc = __half2float(d[(size_t) r * (cols / 32) + c / 32]);
-            const int8_t* w = (const int8_t*) &w4;
-            const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
-                            w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
-            acc[a] += sc * v;
+            for (int a = 0; a < G1_R; ++a) {
+                const int r = r0 + a;
+                if (r >= rows) break;
+                const int4 w4 = __ldg((const int4*) (q + (size_t) r * cols + c));
+                const float sc = __half2float(d[(size_t) r * (cols / 32) + c / 32]);
+                acc[a] += (sc * dx) * ink2_dot4(w4, qx);
+            }
+        } else {
+#pragma unroll
+            for (int a = 0; a < G1_R; ++a) {
+                const int r = r0 + a;
+                if (r >= rows) break;
+                const int4 w4 = __ldg((const int4*) (q + (size_t) r * cols + c));
+                const float sc = __half2float(d[(size_t) r * (cols / 32) + c / 32]);
+                const int8_t* w = (const int8_t*) &w4;
+                const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
+                                w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
+                acc[a] += sc * v;
+            }
         }
     }
     const Segs& segs = A.sg[pi];
@@ -245,7 +260,7 @@ __global__ void __launch_bounds__(256) k_gemv8_p1(GParts1 A) {
     }
     if (threadIdx.x == 0) g_cntx[P.c0 + bx] = 0;
 }
-template <int TT>
+template <int TT, int DP = 0>
 __global__ void __launch_bounds__(256) k_gemv8_pT(GPartsT A) {
     __shared__ bool last;
     int pi = 0;
@@ -266,36 +281,54 @@ __global__ void __launch_bounds__(256) k_gemv8_pT(GPartsT A) {
     for (int ch = ch0; ch < ch1; ++ch) {
         const int c = ch * 512 + lane * 16;
         if (c >= cols) continue;
-        float wf[G1_R][16], sc[G1_R];
-#pragma unroll
-        for (int a = 0; a < G1_R; ++a) {
-            const int r = r0 + a;
-            const int4 w4 = r < rows ? __ldg((const int4*) (q + (size_t) r * cols + c)) : make_int4(0, 0, 0, 0);
-            sc[a] = r < rows ? __half2float(d[(size_t) r * (cols / 32) + c / 32]) : 0.0f;
-            const int8_t* w = (const int8_t*) &w4;
-#pragma unroll
-            for (int j = 0; j < 16; ++j) wf[a][j] = (float) w[j];
-        }
-#pragma unroll
-        for (int t = 0; t < TT; ++t) {
-            const float* xt = x + (size_t) t * ldx;
-            const float4 x0 = __ldg((const float4*) (xt + c)), x1 = __ldg((const float4*) (xt + c + 4)), x2 = __ldg((const float4*) (xt + c + 8)),
-                         x3 = __ldg((const float4*) (xt + c + 12));
+        if constexpr (DP && INK2_DP4A_NATIVE) {
+            int4 w4[G1_R];
+            float sc[G1_R];
 #pragma unroll
             for (int a = 0; a < G1_R; ++a) {
-                const float* w = wf[a];
-                const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
-                                w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
-                acc[a][t] += sc[a] * v;
+                const int r = r0 + a;
+                w4[a] = r < rows ? __ldg((const int4*) (q + (size_t) r * cols + c)) : make_int4(0, 0, 0, 0);
+                sc[a] = r < rows ? __half2float(d[(size_t) r * (cols / 32) + c / 32]) : 0.0f;
+            }
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                const float* xt = x + (size_t) t * ldx;
+                const float4 x0 = __ldg((const float4*) (xt + c)), x1 = __ldg((const float4*) (xt + c + 4)), x2 = __ldg((const float4*) (xt + c + 8)),
+                             x3 = __ldg((const float4*) (xt + c + 12));
+                uint32_t qx[4];
+                float dx;
+                ink2_q8_16(x0, x1, x2, x3, qx, dx);
+#pragma unroll
+                for (int a = 0; a < G1_R; ++a) acc[a][t] += (sc[a] * dx) * ink2_dot4(w4[a], qx);
+            }
+        } else {
+            float wf[G1_R][16], sc[G1_R];
+#pragma unroll
+            for (int a = 0; a < G1_R; ++a) {
+                const int r = r0 + a;
+                const int4 w4 = r < rows ? __ldg((const int4*) (q + (size_t) r * cols + c)) : make_int4(0, 0, 0, 0);
+                sc[a] = r < rows ? __half2float(d[(size_t) r * (cols / 32) + c / 32]) : 0.0f;
+                const int8_t* w = (const int8_t*) &w4;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) wf[a][j] = (float) w[j];
+            }
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                const float* xt = x + (size_t) t * ldx;
+                const float4 x0 = __ldg((const float4*) (xt + c)), x1 = __ldg((const float4*) (xt + c + 4)), x2 = __ldg((const float4*) (xt + c + 8)),
+                             x3 = __ldg((const float4*) (xt + c + 12));
+#pragma unroll
+                for (int a = 0; a < G1_R; ++a) {
+                    const float* w = wf[a];
+                    const float v = w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w + w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w +
+                                    w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w + w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w;
+                    acc[a][t] += sc[a] * v;
+                }
             }
         }
     }
     const SegsT& segs = A.sg[pi];
-    auto store = [&](int r, int t, float v) {
-        int i = 0;
-        while (i + 1 < segs.n && r >= segs.r0[i + 1]) ++i;
-        segs.dst[i][(size_t) t * segs.ld[i] + (r - segs.r0[i])] = v;
-    };
+
 #pragma unroll
     for (int a = 0; a < G1_R; ++a) {
         const int r = r0 + a;
@@ -303,7 +336,7 @@ __global__ void __launch_bounds__(256) k_gemv8_pT(GPartsT A) {
         for (int t = 0; t < TT; ++t) {
             const float v = warp_sum(acc[a][t]);
             if (lane == 0 && r < rows) {
-                if (S == 1) store(r, t, v);
+                if (S == 1) seg_storeT(segs, r, t, v);
                 else g_partx[P.p0 + ((size_t) s * TT + t) * rows + r] = v;
             }
         }
@@ -320,7 +353,7 @@ __global__ void __launch_bounds__(256) k_gemv8_pT(GPartsT A) {
         if (r >= rows) continue;
         float v = 0;
         for (int k = 0; k < S; ++k) v += ((volatile float*) g_partx)[P.p0 + ((size_t) k * TT + t) * rows + r];
-        store(r, t, v);
+        seg_storeT(segs, r, t, v);
     }
     if (threadIdx.x == 0) g_cntx[P.c0 + bx] = 0;
 }

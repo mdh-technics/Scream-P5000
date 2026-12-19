@@ -415,12 +415,15 @@ unchanged. Its prompt path multiplied f16 tiles, which GP104 is the wrong card f
 `build-p5000/` and gives that path f32 products (`k_gemm32`, `engine-q4e/src/q4e_pf.cuh`):
 
 - **f32 weights and products.** Each 32-value weight run is decoded to f32 (Q8_0, Q4_K, Q5_K, Q6_K, and IQ3_S/IQ4_XS
-  through the P100's f16 units, widened exactly), the f16 activations are staged to f32 once a tile, and the sums are f32
-  FMAs. The products are the P100's at rounding level, not bit for bit: the P100 rounds each product and its f16 sums, the
-  f32 path rounds the product and the sums in f32.
-- **Tiles.** A dense block is 128 weight rows by 32 tokens: 43.5 KB of shared memory, two blocks an SM. The experts' tile
-  is 128 rows by 32 slots; `Q4E_PF_MBT=64` keeps its 64 x 64 tile (34.8 KB), and `Q4E_PF_MBT=16` would need 69 KB, so the
-  sm_61 build clamps it to 32 and says so.
+  directly from their grids by byte permutes, bit-identical to the f32 reference decode), the f16 activations are staged to
+  f32 once a tile, and the sums are f32 FMAs. The products are the P100's at rounding level, not bit for bit: the P100
+  rounds each product and its f16 sums, the f32 path rounds the product and the sums in f32.
+- **Tiles.** A dense block is 128 weight rows by 32 tokens: 43.5 KB of shared memory, two blocks an SM. On sm_61 the f32
+  tiles run 256 threads a block: dense, hyper-connection up and expert down `256,32,4,4`; expert gate|up `256,16,8,2` up
+  to chunks of 768 slots and `128,16,8,4` above (the sums match the 128-thread shapes). Token-group skipping is on by
+  default for the 256-thread tiles (`Q4E_PF_TSKIP=0` turns it off); the k-start of the run loop follows the row block so
+  the sums match the 128-thread shapes. `Q4E_PF_MBT=64` keeps its 64 x 64 tile (34.8 KB), and `Q4E_PF_MBT=16` would need
+  69 KB, so the sm_61 build clamps it to 32 and says so.
 - **Everything else is the P100's.** The graphs, the two-card split and exchange, the chunked reader and the windows are
   the same kernels and the same bits as the P100 build; the P100 build itself is unchanged.
 
@@ -458,7 +461,29 @@ prompts of 26 to 3,000 tokens ran at 72-84), **696 tok/s** reading 38,862 tokens
 with 512-token chunks. The P100 does 145 fresh and 1,497 reading the same 38,862. 4096-token chunks are the fastest
 mdh-technics measured (2048: 643 tok/s), and the `MBT=32` expert tile beats `MBT=64` on this read (696 against 640). The
 f16 comparison build shows why the f32 path is needed: the same 3,000-token prompt takes 85.0 s there, against 4.13 s
-with `k_gemm32`.
+with `k_gemm32`. After the 21 Dec f32 tile changes (`256,32,4,4` dense/hc-up/down, `256,16,8,2` gate|up to 768 slots,
+token-group skip on for the 256-thread tiles, row-aligned k-starts): `q4e` `pf_bench read --len 8192 --chunk 4096`
+**859.2 tok/s** against 720.0 before (+19.3 %); `bench --chunk 2048` 991 tok/s for 40 layers against 806. The layer
+checks are unchanged: `val2` bit-identical for Q4_K, Q5_K, Q6_K, Q6_KX, IQ3_S and IQ4_XS; `pf_bench bench` rel within
+5e-5-3.5e-4; KL against the f16 reference median 1.3e-3, max 5.9e-3, argmax the same on 4 of 4, greedy 16 tokens the
+same in 4 of 4 prompts (the full 38,862-token read was not re-run on the P5000s).
+
+**Opt-in DP4A prompt products (`Q4E_PF_DP4A=1`, off).** The sm_61 build has an optional lossy DP4A path for the 32-token
+prompt tiles (`k_gemm32_dp4a`, `engine-q4e/src/q4e_pf.cuh`; the default f32 path is untouched). The activations are
+quantized once per 32 values to int8 with an f32 scale and sum (`q8_1`), the weights are decoded to packed int8 words in
+shared memory with their per-16 scales (and Q4_K/Q5_K offsets), and each 16-value half is accumulated in int32 with
+`__dp4a` and folded in f32; Q8_0, Q4_K, Q5_K, Q6_K/Q6_KX, IQ3_S and IQ4_XS are handled, and all 20 DP4A kernels are
+`STACK:0`. `Q4E_PF_DP4A=1` covers Dense8, HcUp, MoeGU and MoeDown; `=2` leaves Dense8 and HcUp on f32 and applies DP4A
+to the experts only. With exact-q8 activations every production 32-slot shape and type agrees with the f32 path to
+max rel 1.9e-6 (MoeGU Q4_K/IQ4_XS/Q6_KX bit-identical); with random activations a product's relative error is
+3.1e-3-4.2e-3. On the P5000s: `pf_bench read --len 8192 --chunk 4096` **1184.6 tok/s** with `=1` against 865.2 f32
+(+36.9 %), and **951.2** with `=2`; `bench --chunk 2048` 40 layers **1457 tok/s** against 1033 (+41 %), router top-8
+0 of 16384 picks different. The loss is real: `pf_bench bench` layer relative errors rise from 2e-4-3.6e-4 to
+0.8-1.3 %; on the four short `pf_bench kl` prompts against the windows, `=1` gives KL median 2.70e-2 / max 7.34e-2
+(against 1.29e-3 / 5.86e-3 for f32), argmax the same in 4 of 4, greedy 16 tokens the same in 2 of 4; `=2` gives
+median 2.24e-2 / max 5.25e-2, greedy 16 tokens the same in 4 of 4. On the 9 prompts of 26 to 3,000 tokens, `=1` gives
+16 of 16 greedy tokens identical to the f32 chunk path in all 9 (the 26-token prompt uses the windows in both builds;
+the 8 chunk prompts match 16/16). Both values are off by default; the exact f32 path stays the default.
 
 **Correctness.** The chunk path against the windows on the same inputs, layer by layer: every dense and expert product
 agrees to `rel` 5e-5-3.5e-4, and the router's top-8 is the same 4,096 of 4,096. End to end on the 9 prompts (26 to 3,000
@@ -505,6 +530,7 @@ the P100's kernels and bits.
 | `CUDA_MODULE_LOADING` | `EAGER` | q4e sets `EAGER` unless the environment says otherwise: every kernel's code (~40 MB a card) is on the cards before the K/V cache takes what is left, not loaded during the first prompt read |
 | `Q4E_CKP_EVERY` | 65536 | positions between host checkpoints of a read |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
+| `Q4E_PF_DP4A` | 0 (off) | 1: the sm_61 build's 32-token prompt products (Dense8, HcUp, MoeGU, MoeDown) on int8 activations (q8 per 32) and native DP4A, **lossy** against the f32 path; 2: only MoeGU/MoeDown, Dense8/HcUp stay f32. Read 8192 in 4096-chunks: 865 → 1185 tok/s (`=1`) or 951 (`=2`); `=1` gives KL median 2.7e-2 against the windows on four short prompts, `=2` 2.2e-2; 16 greedy tokens identical to f32 chunks on all 9 long/short test prompts (`=1`). Only the sm_61 build has it |
 | `Q4E_DRAFT_MIN_P` | 0.6 | the MTP draft gate |
 | `Q4E_XCHG=host` | P2P (checked) | exchanges through pinned host memory (for cards without P2P, e.g. passed through to a VM). Since 11 Dec (#49) the chunked read's copies between the cards take the host path too, and since 13 Dec the MTP layer stays folded into the window there too (the fold's argmax rows go through mapped host memory): the same bits. `Q4E_XCHG=p2p`: card to card even where the check finds it slower than host memory |
 | `Q4E_P2P_PROBE=0` | probe | skips both P2P checks: the child process's (below) and the in-process test (#49), where with peer access reported 1 MiB goes each way by copy and by a kernel's stores, and on a mismatch (an IOMMU translating DMA without `iommu=pt` delivers zeros with no CUDA error) the engine exchanges through host memory and says so in the log |
@@ -518,7 +544,7 @@ profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % o
 | Variable | Without it | Both configs | What |
 |---|---|---|---|
 | `Q4E_PF_HCSPLIT=1` | 0 (off) | 1 | the read's hyper-connection mixers: each card over its own half of a chunk's rows (the 36k read +9 %) |
-| `Q4E_PF_TSKIP=1` | 0 (off) | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %) |
+| `Q4E_PF_TSKIP=1` | 0 (off) | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %). On P5000's f32 256-thread tiles on by default (`Q4E_PF_TSKIP=0` turns it off) |
 | `Q4E_PF_GDNSIDE=2` | 0 (off) | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
 | `Q4E_SELR=2` | 0 (off) | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
 | `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |

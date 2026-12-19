@@ -220,6 +220,7 @@ struct Engine {
     bool mix3 = getenv("INK2_MIX3") ? atoi(getenv("INK2_MIX3")) != 0 : true;   // p51: the depth mixes of few rows in two launches
     bool xll = getenv("INK2_XLL") ? atoi(getenv("INK2_XLL")) != 0 : true;   // p52: T = 1 exchanges as 8-byte words (value | sequence)
     int g1w = getenv("INK2_G1W") ? atoi(getenv("INK2_G1W")) : 4;   // p53: dense Q8S T = 1 by k_gemv8_t1w, rows a warp (1 / 2 / 4; 0 off)
+    bool dp4a = getenv("INK2_DP4A") ? atoi(getenv("INK2_DP4A")) != 0 : false;   // INK2_DP4A=1 (lossy, sm_61): dense Q8S GEMVs with int8 activations and DP4A
     bool ckspare = getenv("INK2_CKSPARE") ? atoi(getenv("INK2_CKSPARE")) != 0 : true;   // p55: a spare checkpoint buffer made between requests
     const int att_w = getenv("INK2_ATT_W") ? atoi(getenv("INK2_ATT_W")) : 1;   // p61: a window's rows in one block of k_attn_decw (full layers)
     const int att_w_min = getenv("INK2_ATT_W_MIN") ? atoi(getenv("INK2_ATT_W_MIN")) : 64;   // p61: from so many parts (64 = 4k; kodachat -0.3 % below)
@@ -1243,18 +1244,33 @@ struct Engine {
         const int S = blocks >= 112 ? 1 : std::min(nch, (112 + blocks - 1) / blocks);
         if (g1w == 1 || g1w == 2 || g1w == 4) {   // p53: a warp's rows with all S parts
             const int rpb = 8 * g1w;
-            if (g1w == 1) k_gemv8_t1w<1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
-            else if (g1w == 2) k_gemv8_t1w<2><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
-            else k_gemv8_t1w<4><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            if (g1w == 1) {
+                if (dp4a) k_gemv8_t1w<1, 1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+                else k_gemv8_t1w<1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            } else if (g1w == 2) {
+                if (dp4a) k_gemv8_t1w<2, 1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+                else k_gemv8_t1w<2><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            } else {
+                if (dp4a) k_gemv8_t1w<4, 1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+                else k_gemv8_t1w<4><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            }
         } else
-        if (g1wpb == 4) k_gemv8_t1<4><<<dim3((m.rows + 15) / 16, S), 128, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
-        else if (g1wpb == 2) k_gemv8_t1<2><<<dim3((m.rows + 7) / 8, S), 64, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
-        else k_gemv8_t1<8><<<dim3(blocks, S), 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+        if (g1wpb == 4) {
+            if (dp4a) k_gemv8_t1<4, 1><<<dim3((m.rows + 15) / 16, S), 128, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            else k_gemv8_t1<4><<<dim3((m.rows + 15) / 16, S), 128, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+        } else if (g1wpb == 2) {
+            if (dp4a) k_gemv8_t1<2, 1><<<dim3((m.rows + 7) / 8, S), 64, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            else k_gemv8_t1<2><<<dim3((m.rows + 7) / 8, S), 64, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+        } else {
+            if (dp4a) k_gemv8_t1<8, 1><<<dim3(blocks, S), 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            else k_gemv8_t1<8><<<dim3(blocks, S), 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+        }
     }
     // p6c: T rows with k_gemv8_t1's sums (the same parts S as at T = 1)
     template <int TT>
     void t1tt(Card& K, const Mat& m, const float* x, int ldx, const SegsT& sg, dim3 g, int S) {
-        k_gemv8_t1TT<TT><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S);
+        if (dp4a) k_gemv8_t1TT<TT, 1><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S);
+        else k_gemv8_t1TT<TT><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S);
     }
     void gemv8_t1T(Card& K, const Mat& m, const float* x, int ldx, const SegsT& sg, int T) {
         const int blocks = (m.rows + G1_BR - 1) / G1_BR, nch = (m.cols + 511) / 512;
@@ -1278,7 +1294,8 @@ struct Engine {
             case 16: return t1tt<16>(K, m, x, ldx, sg, g, S);
             default: break;
         }
-        k_gemv8_t1T<<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S, T);
+        if (dp4a) k_gemv8_t1T<1><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S, T);
+        else k_gemv8_t1T<0><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S, T);
     }
     // p9: the drafter's matrices (DBLK = 8 rows, ingest windows) by the window GEMV instead of k_gemv8 (~85-186 GB/s)
     void dsgemv(Card& K, const Mat& m, const float* x, int ldx, float* y, int ldy, int T) {
@@ -1471,8 +1488,25 @@ struct Engine {
             }
             A1.n = AT.n = 3;
             if (p0 > GM_PART || c0 > 4096) throw std::runtime_error("k_gemv8_p: parts too big");
-            switch (T) {
-                case 1: k_gemv8_p1<<<b0, 256, 0, K.st>>>(A1); break;
+            if (dp4a) switch (T) {
+                case 1: k_gemv8_p1<1><<<b0, 256, 0, K.st>>>(A1); break;
+                case 2: k_gemv8_pT<2, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 3: k_gemv8_pT<3, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 4: k_gemv8_pT<4, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 5: k_gemv8_pT<5, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 6: k_gemv8_pT<6, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 7: k_gemv8_pT<7, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 8: k_gemv8_pT<8, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 9: k_gemv8_pT<9, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 10: k_gemv8_pT<10, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 11: k_gemv8_pT<11, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 12: k_gemv8_pT<12, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 13: k_gemv8_pT<13, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 14: k_gemv8_pT<14, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 15: k_gemv8_pT<15, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                default: k_gemv8_pT<16, 1><<<b0, 256, 0, K.st>>>(AT); break;
+            } else switch (T) {
+                case 1: k_gemv8_p1<0><<<b0, 256, 0, K.st>>>(A1); break;
                 case 2: k_gemv8_pT<2><<<b0, 256, 0, K.st>>>(AT); break;
                 case 3: k_gemv8_pT<3><<<b0, 256, 0, K.st>>>(AT); break;
                 case 4: k_gemv8_pT<4><<<b0, 256, 0, K.st>>>(AT); break;

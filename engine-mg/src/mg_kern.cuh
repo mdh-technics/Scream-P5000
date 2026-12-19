@@ -4,6 +4,16 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+// The build's SM (build.sh --p5000: -DMG_ARCH=61, 60 otherwise). GP104's (Quadro P5000) FP16 arithmetic runs at 1/64 of its
+// f32 rate: on sm_61 the default paths are f32 (k_mv2 DT 1, k_gemm32, attention without k_fa). The sm_60 build's kernels and
+// defaults are unchanged; the f16 paths stay available for comparison through MG_DOT=2, MG_FA=1 and MG_PF_F16=1.
+#ifndef MG_ARCH
+#define MG_ARCH 60
+#endif
+#ifndef MG_F32
+#define MG_F32 (MG_ARCH >= 61)
+#endif
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>

@@ -14,6 +14,9 @@
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
 #include "dflash2.hpp"
+#if FNX_ARCH == 61
+#include "p5000_dense.cuh"
+#endif
 #if FNX_HIP
 #include "hip/rccl.h"
 #endif
@@ -653,9 +656,19 @@ void lat_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const __half* X,
                              f16_out ? CUDA_R_16F : CUDA_R_32F, ldo, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "latent gemm");
     }
 }
-// the sm_61 dense product: W (split Q8_0) dequantized to f32 in slices of rows (p.wh as PF_WH/2 floats), then SGEMM
+// the sm_61 dense product: W (split Q8_0) decoded straight to f32 shared tiles (p5000_dense.cuh), or with
+// FNX_P5000_DENSE=0 dequantized to f32 in slices of rows (p.wh as PF_WH/2 floats), then SGEMM
 void pf_sgemm32(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s) {
     if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
+#if FNX_ARCH == 61
+    if (p5d::dense_on()) {
+        if (cols % 32 != 0) throw std::runtime_error("prefill: a dense matrix's columns not in units of 32");
+        if (p5d::dense_gemm32<float>(w.q, w.d, rows, cols, x, C, out, ldo, s)) {
+            ckc(cudaGetLastError(), "p5000 dense sgemm32");
+            return;
+        }
+    }
+#endif
     const size_t cap = PF_WH / 2;
     if (cols % 32 != 0 || (size_t) cols > cap) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f32 staging");
     float* wf = reinterpret_cast<float*>(p.wh);
@@ -666,9 +679,17 @@ void pf_sgemm32(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x,
         pf_sgemm(p, wf, nr, cols, x, C, out + r0, ldo);
     }
 }
-// out = W . xh for a split-layout Q8_0 matrix (dequantized to f16), xh: C rows of cols as f16 already in p.xh
+// out = W . xh for a split-layout Q8_0 matrix, xh: C rows of cols as f16 already in p.xh
 void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
 #if FNX_ARCH == 61
+    if (p5d::dense_on()) {
+        if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
+        if (cols % 32 != 0) throw std::runtime_error("prefill: a dense matrix's columns not in units of 32");
+        if (p5d::dense_gemm32<__half>(w.q, w.d, rows, cols, p.xh, C, out, ldo, s)) {
+            ckc(cudaGetLastError(), "p5000 dense xh");
+            return;
+        }
+    }
     // X (p.xh, C rows of cols) to f32 in p.xf; p.xf is free here (the embeddings' copy is spent, the draft's input is
     // written right before its own products) and holds pf_c_ * D floats, more than C rows of N
     k_f16_f32_flat<<<grid_for((size_t) C * cols), 256, 0, s>>>(p.xh, (size_t) C * cols, p.xf);
@@ -697,6 +718,14 @@ void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, i
 // the shared expert's down product (out = sh_down . shh for C rows), f16 X in p.shh
 void pf_shared_down(Engine::Pf& p, const Q8S& w, int ffs, int C, float* out, cudaStream_t s) {
 #if FNX_ARCH == 61
+    if (p5d::dense_on()) {
+        if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
+        if (ffs % 32 != 0) throw std::runtime_error("prefill: a dense matrix's columns not in units of 32");
+        if (p5d::dense_gemm32<__half>(w.q, w.d, N, ffs, p.shh, C, out, N, s)) {
+            ckc(cudaGetLastError(), "p5000 dense shared_down");
+            return;
+        }
+    }
     k_f16_f32_flat<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shh, (size_t) C * ffs, p.xf);
     pf_sgemm32(p, w, N, ffs, p.xf, C, out, N, s);
 #else
@@ -726,15 +755,34 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     if (prep4) k_hcb_prep4<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);
     else k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
 #if FNX_ARCH == 61
-    // f32 down and up products (sm_61): X in p.xf (pf_c_ * D floats), the weights in p.wh as floats
-    float* wf = reinterpret_cast<float*>(p.wh);
-    k_f16_f32_flat<<<grid_for((size_t) C * D), 256, 0, s>>>(p.xh, (size_t) C * D, p.xf);
-    k_q8s_f32<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, wf);
-    pf_sgemm(p, wf, LR, D, p.xf, C, p.lo32, LR);
-    k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
-    k_f16_f32_flat<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo16, (size_t) C * LR, p.xf);
-    k_q8s_f32<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, wf);
-    pf_sgemm(p, wf, D, LR, p.xf, C, p.up32, D);
+    if (p5d::dense_on()) {
+        // direct Q8_0 f32 tiles (p5000_dense.cuh): p.xh is f16, p.lo16 is f16, no staging; each product falls back to
+        // the expand + SGEMM path on its own when the tile kernel does not pay (short columns, few blocks)
+        if (!w_down.q || !w_up.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
+        float* wf = reinterpret_cast<float*>(p.wh);
+        if (!p5d::dense_gemm32<__half>(w_down.q, w_down.d, LR, D, p.xh, C, p.lo32, LR, s)) {
+            k_f16_f32_flat<<<grid_for((size_t) C * D), 256, 0, s>>>(p.xh, (size_t) C * D, p.xf);
+            k_q8s_f32<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, wf);
+            pf_sgemm(p, wf, LR, D, p.xf, C, p.lo32, LR);
+        }
+        k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
+        if (!p5d::dense_gemm32<__half>(w_up.q, w_up.d, D, LR, p.lo16, C, p.up32, D, s)) {
+            k_f16_f32_flat<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo16, (size_t) C * LR, p.xf);
+            k_q8s_f32<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, wf);
+            pf_sgemm(p, wf, D, LR, p.xf, C, p.up32, D);
+        }
+        ckc(cudaGetLastError(), "p5000 dense hc_read");
+    } else {
+        // f32 down and up products (sm_61): X in p.xf (pf_c_ * D floats), the weights in p.wh as floats
+        float* wf = reinterpret_cast<float*>(p.wh);
+        k_f16_f32_flat<<<grid_for((size_t) C * D), 256, 0, s>>>(p.xh, (size_t) C * D, p.xf);
+        k_q8s_f32<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, wf);
+        pf_sgemm(p, wf, LR, D, p.xf, C, p.lo32, LR);
+        k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
+        k_f16_f32_flat<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo16, (size_t) C * LR, p.xf);
+        k_q8s_f32<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, wf);
+        pf_sgemm(p, wf, D, LR, p.xf, C, p.up32, D);
+    }
     k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, p.xh, nullptr, nullptr);   // prep made the inject rows
 #else
     k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);

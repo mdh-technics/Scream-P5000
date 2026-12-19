@@ -101,6 +101,34 @@ __device__ __forceinline__ void fold(half2 (&a)[TL][RL], float (&s)[TL][RL]) {
     }
 }
 
+#if MG_F32
+// f32 Q4_K unit for sm_61 (k_gemm32): the nibble bytes go straight into the mantissa of 2^23 (no I2F), then the scale and
+// offset in f32. o[0..15] the step's columns 16 h .. 16 h + 15 (sub-block 2 j), o[16..31] columns 32 + 16 h .. (2 j + 1).
+__device__ __forceinline__ float t32_byte(uint32_t w, int k) {
+    return __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7540u | (uint32_t) k)) - 8388608.f;
+}
+__device__ __forceinline__ void q4k_dec32(const Raw& r, int k0, float (&o)[32]) {
+    const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+    const int j = (k0 >> 6) & 3;
+    int sc0, m0, sc1, m1;
+    q4k_scales(r.c, j, sc0, m0, sc1, m1);
+    __half_raw dr, mr;
+    dr.x = (unsigned short) (r.c.x & 0xFFFFu);
+    mr.x = (unsigned short) (r.c.x >> 16);
+    const float d = __half2float(__half(dr)), dm = __half2float(__half(mr));
+    const float a0 = d * (float) sc0, b0 = -dm * (float) m0, a1 = d * (float) sc1, b1 = -dm * (float) m1;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t lo = wa[k] & 0x0F0F0F0Fu, hi = (wa[k] >> 4) & 0x0F0F0F0Fu;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            o[4 * k + b] = fmaf(t32_byte(lo, b), a0, b0);
+            o[16 + 4 * k + b] = fmaf(t32_byte(hi, b), a1, b1);
+        }
+    }
+}
+#endif
+
 // Y[t][r] = W[r] . X[t] for the Q4_K rows 0..M-1 of W (nb superblocks a row), X: T rows of K f16 (ldx apart), Y: f32 rows ldy apart.
 // Blocks (row tiles, token tiles)
 template <bool IL = false>
@@ -132,6 +160,11 @@ struct DenseKT {   // IL (21 Dec): the rows interleaved in groups of 32 (mg_lr.c
         }
     }
     __device__ void wdec(const Tile&, const Raw& r, int k0, int, uint4* o) const { q4k_dec(r, k0, o); }
+#if MG_F32
+    __device__ bool idle(const Tile&, int) const { return false; }
+    __device__ int cc0(const Tile& c, int lr0) const { return ((c.r0 + lr0) >> 3) & 15; }
+    __device__ void wdec32(const Tile&, const Raw& r, int k0, int, float (&o)[32]) const { q4k_dec32(r, k0, o); }
+#endif
     __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (X + (size_t) (c.t0 + tl) * ldx) : nullptr; }
     template <int TL, int RL>
     __device__ void epi(const Tile& c, int tl0, int lr0, const float (&s)[TL][RL]) const {
@@ -225,6 +258,93 @@ __global__ void __launch_bounds__(NT) k_gemm(const P p) {
     }
     p.epi(c, ti * TL, ni * RL, s);
 }
+
+#if MG_F32
+// The same product in f32 (sm_61, from q4e_pf.cuh's k_gemm32): weights are decoded to f32 and the f16 tokens staged to f32
+// once a k-step; the sums are FFMA throughout. Shared rows are padded to 68 floats; 128 rows x 32 tokens is 42.5 KB, two
+// blocks an SM; the default on the P5000 is 64 x 64 (34.8 KB, bit-identical sums). The sums are f32 from the start instead
+// of f16 in stretches, so close to k_gemm's tokens, not identical.
+template <class P, int NT, int RG, int RL, int TL>
+__global__ void __launch_bounds__(NT, 2) k_gemm32(const P p) {
+    constexpr int BM = RG * RL, BT = (NT / RG) * TL, UPT = 2 * BM / NT, XPT = BT * 8 / NT;
+    static_assert(NT % RG == 0 && (2 * BM) % NT == 0 && (BT * 8) % NT == 0 && RG >= 8, "mg_pf: f32 tile shape");
+    static_assert((BM + BT) * (KS + 4) * 4 <= 48 * 1024, "mg_pf: f32 tiles over the 48 KB of static shared memory");
+    __shared__ __align__(16) float sw[BM][KS + 4];
+    __shared__ __align__(16) float sx[BT][KS + 4];
+    typename P::Tile c;
+    if (!p.template setup<BM, BT>(c)) return;
+    const int tid = threadIdx.x, ni = tid % RG, ti = tid / RG;
+    const bool idle = p.idle(c, ti * TL);
+    const uint4* xp[XPT];
+#pragma unroll
+    for (int j = 0; j < XPT; ++j) xp[j] = p.xrow(c, (tid + j * NT) >> 3);
+    Raw raw[UPT];
+    uint4 xv[XPT];
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int j = 0; j < UPT; ++j) {
+            const int u = tid + j * NT;
+            p.wload(c, u >> 1, u & 1, k0, raw[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < XPT; ++j) xv[j] = xp[j] ? __ldg(xp[j] + (k0 >> 3) + ((tid + j * NT) & 7)) : make_uint4(0u, 0u, 0u, 0u);
+    };
+    float s[TL][RL];
+#pragma unroll
+    for (int i = 0; i < TL; ++i)
+#pragma unroll
+        for (int r = 0; r < RL; ++r) s[i][r] = 0.f;
+    fetch(0);
+    for (int k0 = 0; k0 < p.K; k0 += KS) {
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < UPT; ++j) {
+            const int u = tid + j * NT, lr = u >> 1, h = u & 1;
+            float o[32];
+            p.wdec32(c, raw[j], k0, h, o);
+            // the unit's first 16 values are columns 16 h .. 16 h + 15, its second 16 are 32 + 16 h ..
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                *(float4*) &sw[lr][16 * h + 4 * k] = make_float4(o[4 * k], o[4 * k + 1], o[4 * k + 2], o[4 * k + 3]);
+                *(float4*) &sw[lr][32 + 16 * h + 4 * k] = make_float4(o[16 + 4 * k], o[16 + 4 * k + 1], o[16 + 4 * k + 2], o[16 + 4 * k + 3]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < XPT; ++j) {
+            const int v = tid + j * NT, row = v >> 3, ch = v & 7;
+            const uint32_t u[4] = {xv[j].x, xv[j].y, xv[j].z, xv[j].w};
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&u[h]));
+                *reinterpret_cast<float2*>(&sx[row][8 * ch + 2 * h]) = f;
+            }
+        }
+        if (k0 + KS < p.K) fetch(k0 + KS);
+        __syncthreads();
+        if (idle) continue;
+        int cc = p.cc0(c, ni * RL);
+#pragma unroll
+        for (int st = 0; st < 16; ++st) {
+            float4 wr[RL], xr[TL];
+#pragma unroll
+            for (int r = 0; r < RL; ++r) wr[r] = *reinterpret_cast<const float4*>(&sw[ni * RL + r][4 * cc]);
+#pragma unroll
+            for (int i = 0; i < TL; ++i) xr[i] = *reinterpret_cast<const float4*>(&sx[ti * TL + i][4 * cc]);
+#pragma unroll
+            for (int i = 0; i < TL; ++i)
+#pragma unroll
+                for (int r = 0; r < RL; ++r) {
+                    s[i][r] = fmaf(wr[r].x, xr[i].x, s[i][r]);
+                    s[i][r] = fmaf(wr[r].y, xr[i].y, s[i][r]);
+                    s[i][r] = fmaf(wr[r].z, xr[i].z, s[i][r]);
+                    s[i][r] = fmaf(wr[r].w, xr[i].w, s[i][r]);
+                }
+            cc = (cc + 1) & 15;
+        }
+    }
+    p.epi(c, ti * TL, ni * RL, s);
+}
+#endif  // MG_F32
 
 inline int cdiv(int a, int b) { return (a + b - 1) / b; }
 
@@ -330,13 +450,39 @@ inline void pf_half_report() {
 // Y = W . X for a chunk; the tile shapes are q4e's dense ones (MG_GEMM 0..3) and two larger ones (4: 256 threads, 128 rows x
 // 128 tokens a block, 8 x 8 a lane: the default since 20 Dec, +4 %; 5: 128 x 64, 4 x 8 a lane). Every output is the same sum in the
 // same order whatever the tile: the same bits
+#if MG_F32
+inline int g_gemm = std::getenv("MG_GEMM") ? std::atoi(std::getenv("MG_GEMM")) : 2;   // sm_61: 0 (128 x 32 f32), 1 (64 x 32), 2 (64 x 64; default, bit-identical and faster on the P5000)
+// MG_PF_F16=1 (sm_61 only, off by default): the P100's f16 k_gemm for comparison; the default is the f32 k_gemm32.
+inline int g_pf_f16 = std::getenv("MG_PF_F16") ? std::atoi(std::getenv("MG_PF_F16")) != 0 : 0;
+#else
 inline int g_gemm = std::getenv("MG_GEMM") ? std::atoi(std::getenv("MG_GEMM")) : 4;   // 20 Dec: 4 (128 x 128) +4 %, the same bits
+#endif
 inline int g_fold = std::getenv("MG_FOLD") ? std::atoi(std::getenv("MG_FOLD")) : 1;   // tile 2: k-steps a fold; tile 4: 1 plain, 2 / 4 plain every 2 / 4 k-steps, 3 pairs, 5 pairs every 2
 inline void gemm_q4k(const uint8_t* W, int M, int nb, const __half* X, int T, float* Y, int ldy, cudaStream_t st) {
     if (!g_il && g_pf_half >= 2 && (g_pf_half == 3 || (size_t) M * nb * QK >= (size_t) 50000000)) {   // 2: gate|up (133 M), down (66 M)
         gemm_half(W, M, nb, X, T, Y, ldy, st);
         return;
     }
+#if MG_F32
+    if (!g_pf_f16) {
+        if (g_il) {
+            const DenseKT<true> p{W, M, nb * QK, nb, X, nb * QK, T, Y, ldy};
+            switch (g_gemm) {
+                case 1: k_gemm32<DenseKT<true>, 128, 8, 8, 2><<<dim3(cdiv(M, 64), cdiv(T, 32)), 128, 0, st>>>(p); break;   // 64 x 32
+                case 2: k_gemm32<DenseKT<true>, 128, 8, 8, 4><<<dim3(cdiv(M, 64), cdiv(T, 64)), 128, 0, st>>>(p); break;    // 64 x 64
+                default: k_gemm32<DenseKT<true>, 256, 16, 8, 2><<<dim3(cdiv(M, 128), cdiv(T, 32)), 256, 0, st>>>(p); break; // 128 x 32
+            }
+        } else {
+            const DenseK p{W, M, nb * QK, nb, X, nb * QK, T, Y, ldy};
+            switch (g_gemm) {
+                case 1: k_gemm32<DenseK, 128, 8, 8, 2><<<dim3(cdiv(M, 64), cdiv(T, 32)), 128, 0, st>>>(p); break;   // 64 x 32
+                case 2: k_gemm32<DenseK, 128, 8, 8, 4><<<dim3(cdiv(M, 64), cdiv(T, 64)), 128, 0, st>>>(p); break;    // 64 x 64
+                default: k_gemm32<DenseK, 256, 16, 8, 2><<<dim3(cdiv(M, 128), cdiv(T, 32)), 256, 0, st>>>(p); break; // 128 x 32
+            }
+        }
+        return;
+    }
+#endif
     if (g_il && gemm3(W, M, nb, X, T, Y, ldy, st)) return;
     if (g_il) {
         // tiles of 128 tokens; a rest of up to 64 in tiles of its size (22 Dec: a tile costs the same however many of its tokens are real,

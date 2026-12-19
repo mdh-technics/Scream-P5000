@@ -1,7 +1,11 @@
 #!/bin/bash
-# build.sh [OUT] : build engine-m5n (Mistral 5 Nano on two P100) with nvcc for sm_60.
+# build.sh [--p5000] [OUT] : build engine-m5n (Mistral 5 Nano on two P100s, or on two Quadro P5000s with --p5000) with nvcc.
+#   bash engine-m5n/build.sh                # sm_60, engine-m5n/m5n (the P100 build, unchanged)
 #   ARCH=sm_61 bash engine-m5n/build.sh     # Titan Xp and other GP102 / GP104 cards (README.md, "Other cards")
+#   bash engine-m5n/build.sh --p5000        # sm_61 (M5N_ARCH=61), engine-m5n/build-p5000/m5n
 # The engine knows what it was built for: only an sm_60 build reads prompts in FP16 by default (serve/run_server.sh).
+# The m5n kernels already compute in f32 throughout (f16 only for K/V storage, cublasSgemm for the dense prompt GEMMs), so
+# the P5000 build differs only in the target arch and the output directory.
 # Guarded like q4e's gradi.sh: no build under 30 GiB free RAM, and nvcc stops when MemAvailable falls under 20 GiB.
 #
 # The sm_60 build runs engine-mg/tools/sassfix.py between ptxas and fatbinary: it takes the register bank conflicts out of the FP16
@@ -9,7 +13,11 @@
 # more the first time (the plans are kept in ~/.cache/sassfix). M5N_SASSFIX=0, or no python3: plain nvcc. SASSFIX=FILE: the tool's place.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
-OUT=${1:-$D/m5n}
+P5000=0
+if [ "${1:-}" = "--p5000" ]; then P5000=1; shift; fi
+if [ "$P5000" = 1 ]; then OUT=${1:-$D/build-p5000/m5n}; else OUT=${1:-$D/m5n}; fi
+if [ "$P5000" = 1 ]; then ARCH=sm_61; fi
+mkdir -p "$(dirname "$OUT")"
 avail() { awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo; }
 [ "$(avail)" -lt 30 ] && { echo "build: only $(avail) GiB free, no build"; exit 1; }
 CXX=${CXX:-g++-13}; PY=${PY:-python3}

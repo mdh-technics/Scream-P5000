@@ -70,6 +70,17 @@ peaked at 186 W and 1733 MHz, one of them at 86 °C.
 Against one P5000 the second card nearly doubles the edit and the read (+114 % and +99 %), and gives +76 % on fresh
 writing. The whole model fits in VRAM, so no expert crosses PCIe; the gain is smallest on fresh writing.
 
+### Opt-in DP4A dense Q8S GEMVs (`INK2_DP4A=1`, off)
+
+The dense Q8S GEMVs (`k_gemv8_t1w`, `k_gemv8_t1`, `k_gemv8_t1TT`/`k_gemv8_t1T` and the fused `k_gemv8_p1`/`k_gemv8_pT`)
+can quantize each lane's 16 activations to int8 with an f32 scale and dot them against the int8 weights with native sm_61
+DP4A (`INK2_DP4A=1`; default off, lossy against the f32 activations). The P100's sm_60 build keeps the f32 branch. On the
+P5000s these GEMVs are memory-bandwidth bound (`k_gemv8_t1w` microbenchmark: 220 GB/s of 288, 1.02x with DP4A; 128-token
+CLI generation 46.0 -> 46.8 tok/s), so the speed-up is small. On four real prompts the last-row KL against the f32 build is
+4.1e-4 to 3.5e-3 (median 7.4e-4), argmax the same in 4 of 4, greedy 32 tokens the same in 3 of 4 (the fourth changes a word
+after the first token); on a random-token prompt KL reaches 3.5e-2, inside the q8_1 range llama.cpp shows against f32 (0 to
+0.04, 0.014 average, [INKLING2.md](INKLING2.md#quality)). Leave off unless a lossy Q8S path is wanted.
+
 ## Notes
 
 - **CUDA 12.x is required:** CUDA 13 dropped Pascal (sm_61). The build picks `g++-12` for CUDA 12.0-12.3 automatically;
@@ -83,3 +94,8 @@ writing. The whole model fits in VRAM, so no expert crosses PCIe; the gain is sm
 - **Two P5000s:** build once with `--p5000`; run without `INK2_CARDS=1`. The whole model stays in VRAM (7.36 GiB of
   experts a card at CTX 57344, none in RAM) and both cards work on every layer, as on two P100s. `run.sh` wires
   `INK2_LOSSY=1` only to the one-card build.
+- **Q8S local-memory spills:** the by-value `Segs`/`SegsT` parameters used to put a 100-byte copy in local memory on the
+  P5000 build (`STACK:104`); `seg_store`/`seg_storeT` now select their segment with static indices. All `k_gemv8*`
+  kernels report `STACK:0` except three register-pressure instantiations (`k_gemv8_t1TT<15,1>`, `k_gemv8_t1TT<4,0>`,
+  `k_gemv8_pT<6,0>`) with a single 4-byte spill (`STACK:8`); `cuobjdump -res-usage`. The sums and segment choice are
+  unchanged (prompt-6 and DP4A-prompt-15 dumps bit-identical before/after `seg_storeT`).

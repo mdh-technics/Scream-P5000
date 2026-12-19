@@ -113,14 +113,34 @@ picks the host compiler to match (12.0–12.3 g++-12, 12.4–12.7 g++-13, 12.8+ 
   P100's f16 row kernel back (much slower here). Gate|up of a window of up to 4 rows spreads five lanes over a row's
   chunks (`FNX_P5000_LPR`, default 5; 1 off): a row a lane would give 640 rows five blocks, too few warps to hide the
   loads.
+- **Opt-in DP4A decode experts (`FNX_P5000_DP4A=1`, default off).** The decode row kernel's table types (IQ2_XXS, IQ2_S,
+  IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q4_0, Q2_0) quantize each lane's 16 activations to int8 with an f32 scale and use native
+  sm_61 DP4A (4 byte products an instruction); Q4_K, Q5_K and Q6_KH stay on the f32 row kernel. It is lossy against the f32
+  activations (`FNX_P5000_ROWS` default stays exact f32). On the IQ3_S profile: fresh 49.4 tok/s against 45.5 (+8.6 %),
+  edit py 71.0 against 56.9 (+24.8 %), edit md 72.45 against 58.8 (+23.2 %), long read within noise, writing after it 45.1
+  against 42.5. A standalone check over all eight types (T = 1..16, partial groups, L = 5 and 10) gives the f32 row
+  kernel's bits with exact-q activations (IQ4_XS within 1.6e-7) and at most 0.86 % relative error with random activations;
+  on eight greedy 48-token answers the text is the same on six, differs only in the last token at the length cap on one,
+  and changes one word after five tokens on the other.
+- **Opt-in DP4A prompt experts (`FNX_P5000_PF_DP4A=1`, default off).** A separate switch for the prompt path
+  (`engine/src/p5000_pf_gemm.cuh`): IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q4_0 and Q2_0 stage the tokens' 32-value runs
+  as q8 words and dot them against the row's 8 signed grid words with native DP4A; IQ2_S (two half-run scales) and
+  Q4_K/Q5_K/Q6_KH stay on the f32 prompt kernel. It is lossy against the f32 activations. On the IQ3_S profile the long
+  read rises from 462.3 to 501.4 tok/s (+8.4 %); fresh writing and edits are unchanged within noise. First-token logits
+  agree with the f32 build on six of eight test prompts, and on the other two give KL 5.4e-4 and 1.1e-3 with the same
+  argmax in 8 of 8; greedy 48-token answers are the same text on 7 of 8. The two DP4A switches are independent.
 - **Everything else stays the P100's kernels.** The attention (prompt, and decode with the profile's `FNX_P100_ATTN_DEC=1`)
   and the dense matrices run the f32/int8 P100 kernels on any sm < 70 build. The sm_60 kernels and the P100 build's bits
   are unchanged: `--p5000` adds sm_61 paths instead of editing the sm_60 ones.
 - **The prompt path's dense products are f32.** The P100 profile sets `FNX_PF_F16ACC=1`, which makes cuBLAS run the
   dense prompts' GEMMs with `CUBLAS_COMPUTE_16F`; on GP104 half2 is 1/64 of f32, and that alone took a 1,361-token read
-  to 57.8 s (25 tok/s). The sm_61 engine ignores the switch (it logs that it did): it dequantizes the Q8_0 weights to f32
-  and runs SGEMM (`engine/src/prefill.cu`'s `pf_sgemm32`, staging the f16 activations to `p.xf`), and the same read takes
-  3.5 s (385 tok/s). `profile/fill_profile.py --p5000` writes `FNX_PF_F16ACC=0` so the profile says what runs.
+  to 57.8 s (25 tok/s). The sm_61 engine ignores the switch (it logs that it did) and runs the dense products in f32:
+  by default a direct Q8_0 tile kernel (`engine/src/p5000_dense.cuh`) decodes the weights straight into f32 shared tiles
+  and multiplies against the f16/f32 activations, with per-call fallback to dequantizing slices of the weights and
+  calling cuBLAS SGEMM (`pf_sgemm32`). `FNX_P5000_DENSE=0` puts the expand + SGEMM path back. The tile sums are in f32
+  in ascending k order, so the result is rounding-level equal to the old path, not bit-identical; on the IQ3_S model the
+  long read rises from 463.4 to 484.3 tok/s (+4.5 %) with fresh and edits within noise. `profile/fill_profile.py
+  --p5000` writes `FNX_PF_F16ACC=0` so the profile says what runs.
 - **`--lookup 3` and `FNX_READ_WINDOWS=32`** (P100: 15 and 144). As on the M40, whose cards have the same f16 arithmetic,
   a verify window over four rows costs more per token than it pays: the f32 row kernels' fast form is the five-lanes-a-row
   gate|up for up to 4 rows, and `--lookup 3` keeps lookup windows at four rows. Edits with 15: 39.5 / 38.8 tok/s; with 3:
@@ -163,6 +183,13 @@ The cards' 288 GB/s in place of 732 and 20 SMs in place of 56 explain most of th
 P100's time for 2.5x less bandwidth). The two rewritten paths add no further penalty: the profile's `gu`/`down` (the
 routed experts) take about 29 ms of a four-row edit window's 60 ms, and the f32 prompt GEMMs keep a full prompt read
 within 2.1x of the P100's.
+
+The other engines have P5000 builds and guides of their own: `q4e` ([Q4E.md](Q4E.md#two-quadro-p5000-16-gb)), `ink2`
+([INKLING2-P5000.md](INKLING2-P5000.md)), `mg` ([engine-mg/README.md](../engine-mg/README.md#quadro-p5000-16-gb-sm_61))
+and `m5n` ([engine-m5n/README.md](../engine-m5n/README.md#quadro-p5000-16-gb-sm_61)), each built with its own `--p5000`.
+Full-model P5000 checks (22 Dec 2026): `mg` KL 0.00093 on 18 tokens and 0.00017 on the last 64 of 3,635 (64/64 top-1),
+23-26 tok/s writing and 112-130 tok/s reading 3,635 tokens; `m5n` KL 0.00027-0.00268 (151/152 code, 62/64 at 4,198
+tokens), 57.2 tok/s writing and 588 tok/s reading 4,198 tokens in chunks of 2,048.
 
 
 ## Our numbers
