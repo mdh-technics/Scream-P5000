@@ -395,7 +395,29 @@ build defines `M5N_P5000=1` (`M5N_P5000` defaults to 0 in `m5n_kern.cuh`, so the
 unchanged). The existing m5n kernels already compute in f32 throughout: BF16, Q8_0 and MXFP4 weights are widened/decoded
 to f32, attention, GDP and the indexer keep their f16 K/V storage and convert to f32, and the dense prompt GEMMs use
 `cublasSgemm` (f32); there is no f16-arithmetic kernel or HFMA2 path to replace. All existing switches above apply
-unchanged; the new opt-in P5000 DP4A path is below. The build is sm_61 only and does not mix with the P100 build.
+unchanged, except the P5000-tuned decode defaults below; the opt-in P5000 DP4A path is below too. The build is sm_61
+only and does not mix with the P100 build.
+
+**P5000 decode defaults (29 Dec 2026).** Under `#if M5N_P5000`, `M5N_MVS=7` (the per-shape dispatch in
+`src/m5n_p5000.cuh`) and `M5N_RPW_UP=4` (the experts' UP kernel `k_exp_up2<2,4>`):
+
+- Dense Q8_0 mat-vecs (`M5N_MVS=7`): a token's matrices stay on `k_mvTs<1,2>` (the output head included: 1.615 ms
+  against 1.65–1.76 ms on `k_mvTg`); windows of 2–4 tokens use `k_mvTg` on grids of 20 or 40 blocks that fill the
+  P5000's 20 SMs instead of the P100's 56-SM grid, and the 131,072-row head stays on `k_mvTs` (`k_mvTs<4,4>` for T=4:
+  1.670 against 1.723 ms). `bench/mb_mvg5.cu` (sm_61) checks the same bits and measures every shape T=1..4.
+- The experts' UP runs 4 rows a warp (`M5N_RPW_UP=4`) instead of 8; the same bits.
+- Measured on two P5000 16 GB at 180 W (current MXFP4 upload with Q8_0 dense weights, 8k context, 128 tokens from
+  `one.bin`): one token at a time, warm 100 % expert hits, **72.0–73.5 tok/s** against **68.5–68.7** with the old
+  defaults (+5.3 %); first cold run 62.2 against 60.0 (+3.7 %). MTP head windows (`M5N_MTP_K=1/2/3`,
+  `M5N_MTP_TOKENS=serve/mtp_tokens.bin`, 96–128 tokens): T=2 **77.3** against 75.1 tok/s, T=3 **69.0** against 65.1,
+  T=4 **62.3** against 57.8 (+7.9 %). 4,198-token chunked prompt (chunks of 2,048) then 64 tokens: **64.2** against
+  61.9 tok/s; 33,584 tokens read at 694–708 tok/s (the chunk prompt path is unchanged).
+- Correctness: logits and written tokens are `cmp`-identical between old and new defaults for T=1, MTP T=2/3/4 and the
+  4,198/33,584-token chunked prompts. `M5N_GRAPHS=0` costs ~2.4 % (71.45 against 73.2 tok/s), `M5N_MIRROR=0` is within
+  noise (73.3 against 72.0–73.2). The sm_60 build is byte-identical to the commit before these changes
+  (`cuobjdump -sass` diff 0 lines).
+- The test program's `M5N_MTP_K=1/2/3` turns on fixed MTP drafts for windows of 2/3/4 (`mtpk` is 0 by default); the
+  server enables the adaptive head with `M5N_MTP=1` (set in `serve/run_server.sh`) and `M5N_MTP_TOKENS`.
 
 **Opt-in DP4A prompt products (`M5N_PF_DP4A=1`, default off, lossy).** Under `#if M5N_P5000`, the chunk's dense Q8_0
 GEMMs run `k_m5n_q8_quant` + `k_m5n_q8_dp4a` and the MXFP4 experts run `k_m5n_moe_dp4a` (UP and DOWN, column or row
@@ -410,10 +432,21 @@ ptxas: 64 x 128 tile 123 regs/0 spills, 64 x 256 tile 128 regs/16 B spill, MoE 1
 +5.6 %** (680.2→702.0, 656.1→706.8, 696.1→735.0 tok/s); short prompts mixed/noisy (e.g. 62.4→59.8, 157.7→119.3,
 250.4→240.3 tok/s); decode `pred_tok_s` unchanged within noise; `a_en`/`b_prose`/`d_long` text identical, while
 `c_code`/`d_long_x2`/`d_long_x4` reasoning text differs (the expected loss of an opt-in DP4A path; exact f32 stays the
-default).
+default). These speedups were measured on the 22 Dec build; a 29 Dec smoke run of the same switches on the current build
+(`M5N_CHUNK=2048`, 4,198 tokens) gave 585.7 tok/s against 625.8 for the f32 default, so the path remains opt-in and off.
 
-**Full-model check (22 Dec 2026, two Quadro P5000 16 GB, 180 W a card, Q8_0 upload revision `f3fb9c7`).** Against
-llama.cpp on the CPU (a current build that knows NemoChonk):
+**Full-model check (29 Dec 2026, two Quadro P5000 16 GB, 180 W a card, current MXFP4 upload).**
+
+- Reading `c_code` (152 tokens, one at a time): 2.23 s = 68.1 tok/s; writing 64 tokens: 71.33 tok/s warm (65.81 cold
+  on the first run). `d_long` (4,198 tokens, chunks of 2,048, 64 tokens): prompt 6.2–6.3 s = 670–676 tok/s, writing
+  64.2 tok/s warm (53.1 cold). 33,584 tokens in chunks of 2,048: 47.4–48.4 s = 694–708 tok/s.
+- MTP head drafts (`M5N_MTP_K=1/2/3`, `M5N_MTP_TOKENS=serve/mtp_tokens.bin`): T=2 77.3 tok/s (1.37 tokens a round),
+  T=3 69.0 (1.46), T=4 62.3 (1.56); windows 16.6 / 19.2 / 21.9 ms a round.
+- All logits and written tokens are `cmp`-identical to the old defaults (`M5N_MVS=6 M5N_RPW_UP=8`) in every mode above.
+- Load 33 s; 55.1 % / 52.7 % of the expert halves in VRAM slots at an 8k context (cards 0 / 1).
+
+Earlier 22 Dec check against llama.cpp on the CPU (f32 build before the P5000 decode defaults; Q8_0 upload revision
+`f3fb9c7`):
 
 | Prompt | Tokens | KL mean | Same top-1 | Top-5 overlap |
 |---|---:|---:|---:|---:|
@@ -428,7 +461,6 @@ llama.cpp on the CPU (a current build that knows NemoChonk):
   (7.13 s); chunk by chunk (`M5N_LM=1`): 481.7 tok/s (8.71 s); one token at a time: 57.2 tok/s (73.35 s). `M5N_LM=1`
   and the default groups give bit-identical logits (`cmp`) on the last 64 positions.
 - Writing: 57.15 tok/s on code (128 tokens after the 152-token prompt); 52.35 tok/s after the 4,198-token prompt.
-- Load 33 s; 55.1 % / 52.2 % of the expert halves in VRAM slots at an 8k context (cards 0 / 1).
 
 ## Build
 
@@ -559,7 +591,8 @@ To test writing deep in a conversation without reading it every time, `M5N_STATE
 | `M5N_PF_ZERO`, `M5N_ATTNT` | 1, 5 | reading: the experts' DOWN without relu²'s zeros (the same bits); the attention as tiled products (`k_attn5_*`; 2: `k_attn_T4`, the bits before 22 Dec afternoon) |
 | `M5N_GCONV`, `M5N_LM_TAIL` | 1, 1 | reading: GDP's convolution with a chunk's tokens side by side; the last block only for the rows whose logits are wanted. The same bits |
 | `M5N_IDX2`, `M5N_TKL`, `M5N_IDXSPLIT` | 3, 2, 8192 | reading: the indexer's scores as tiled products (3, `k_idx_score_T5`; 2: a thread a key, `k_idx_score_T3`, the earlier bits; 1: a warp a key, 0: the first kernel), its top-2,048 from a sample's candidates (`k_topk_list_T2`; 1: four radix passes over all scores), each card listing half of a chunk's tokens from this position on (0: both cards all). The same bits; `bench/mb_idx.cu` checks and times them on one card |
-| `M5N_MVS`, `M5N_RTS`, `M5N_DEC` | 6, 1, 2 | writing and windows: the dense products (6: as 5, on grids that stay, `k_mvTg`, `bench/mb_mvg.cu`; 5: the fastest `k_mvTs` for each shape; 0: `k_mv3q`) and the router's with x in shared memory; the experts' nibbles with about one shift each (1: two). The same bits; `bench/mb_mvs.cu`, `bench/mb_rt.cu`, `bench/mb_up.cu` check and time them on one card |
+| `M5N_MVS`, `M5N_RTS`, `M5N_DEC` | 6 (P5000 build: 7), 1, 2 | writing and windows: the dense products (6: as 5, on grids that stay, `k_mvTg`, `bench/mb_mvg.cu`; 5: the fastest `k_mvTs` for each shape; 0: `k_mv3q`; P5000 build: 7, the per-shape sm_61 dispatch in `m5n_p5000.cuh`, `bench/mb_mvg5.cu`) and the router's with x in shared memory; the experts' nibbles with about one shift each (1: two). The same bits; `bench/mb_mvs.cu`, `bench/mb_rt.cu`, `bench/mb_up.cu` check and time them on one card |
+| `M5N_RPW_UP`, `M5N_RPW_DN` | 8 (P5000 build: 4), 0 | writing and windows: rows a warp of the experts' UP / DOWN kernels (4, 8 or 16; DOWN 0: 4 rows with `M5N_DEC=2`, else 8). The same bits; the P5000 build's 4 for UP is +5.3 % warm against the old defaults |
 | `M5N_MV3`, `M5N_ROUTER2` | 1, 1 | writing: matrix x vector with x through L1 (+2.9 %), the router's top-10 merged by one warp (the same picks); 0: the first kernels |
 | `Q4E_PICK_TOP` | 1 | a sampled pick from the cards' top-k (`k_top_keys`) instead of the whole logits row on the host: the same token |
 | `M5N_LOOKUP`, `M5N_LOOKUP_POLICY` | 0 (3 in `run_server.sh`), 1 | the server: up to this many drafts from the conversation a window (0: none), taken only where the measured cost says they pay (policy 0: always); the same answers |

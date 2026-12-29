@@ -37,6 +37,9 @@
 #include "mg_lr.cuh"
 #include "mg_df2.cuh"
 #include "mg_wattn.cuh"
+#if MG_P5000
+#include "mg_p5000.cuh"
+#endif
 #include "q4e_serve.hpp"
 #include "mg_power.hpp"
 
@@ -263,6 +266,9 @@ static void load_card(Model& M, int c) {
     if (g_il) {
         K.lx.xh = (uint4*) dalloc(K, (size_t) WMAX * NBD * 32 * 16);
         K.lx.ssn = falloc(K, (size_t) WMAX * NBD * 8), K.lx.un = falloc(K, WMAX);
+#if MG_P5000
+        K.lx.xf = falloc(K, (size_t) WMAX * NBD * QK);
+#endif
     }
     K.xa16 = halloc(K, (T + 128) * N), K.o16 = halloc(K, (T + 128) * QC), K.h16 = halloc(K, (T + 128) * FFC);   // + 128: k_gemm3 reads whole tiles
     K.dtok = (int*) dalloc(K, 64);
@@ -462,10 +468,15 @@ struct Engine {
         // rows a lane, warps a block, superblocks staged (tools/lrbench.cu, 21 Dec, 125 W); MG_LR_GU_4=2,4,4 (kind, tokens) to try others
         static const char* kn[KINDS] = {"QKV", "O", "GU", "D", "HEAD", "D2KV", "D2FC"};
         for (int t = 1; t <= WMAX; ++t) {
+#if MG_P5000
+            // P5000 f32 k_lr5 (mg_p5000.cuh): one tile for every kind and window size (tools/lrbench5.cu)
+            for (int k = 0; k < KINDS; ++k) lcfg[k][t] = LrCfg{1, 8, 8};
+#else
             static const LrCfg a = {1, 8, 8}, b = {1, 4, 8}, d = {2, 8, 8}, e = {2, 4, 4}, f = {1, 2, 4};
             static const LrCfg best[5][WMAX] = {{a, b, a, a, d, d, d, d}, {b, e, a, a, a, d, a, d}, {d, d, b, f, a, d, d, d}, {a, b, b, d, a, d, d, d}, {a, b, d, d, d, d, d, d}};
             for (int k = 0; k < 5; ++k) lcfg[k][t] = best[k][t - 1];
             lcfg[D2KVK][t] = LrCfg{1, 2, 4}, lcfg[D2FCK][t] = LrCfg{1, 4, 4};
+#endif
             for (int k = 0; k < KINDS; ++k)
                 if (const char* v = env((std::string("MG_LR_") + kn[k] + "_" + std::to_string(t)).c_str())) std::sscanf(v, "%d,%d,%d", &lcfg[k][t].rl, &lcfg[k][t].wpb, &lcfg[k][t].ts);
         }
@@ -516,10 +527,15 @@ struct Engine {
 #ifdef MG_LR_ALL
         return true;
 #else
+#if MG_P5000
+        (void) T;
+        return key == 1808;                                           // P5000 f32 k_lr5: rl 1, 8 warps, 8 superblocks
+#else
         if (key == 1204 || key == 1404 || key == 2808) return true;   // f, the drafter's fc, d
         if (key == 1808) return T != 2 && T != 6 && T != 8;           // a
         if (key == 1408) return T <= 3;                               // b
         return key == 2404 && T == 2;                                 // e
+#endif
 #endif
     }
     template <int TT>
@@ -530,6 +546,16 @@ struct Engine {
         const size_t segs = (size_t) TT * ldy;
         const int key = f.rl * 1000 + f.wpb * 100 + f.ts;
         switch (key) {
+#if MG_P5000
+#define MG_LR5_CASE(R, B, S)                                                                                                                  \
+    case R * 1000 + B * 100 + S:                                                                                                              \
+        if constexpr (lr_used(TT, R * 1000 + B * 100 + S)) k_lr5<TT, R, B, S><<<g, nt, 0, K.st>>>(W, m.rows, m.nb, lx.xf, lx.ssn, y, ldy, segs); \
+        else throw std::runtime_error("mg: this k_lr5 is not built (MG_LR_ALL)");                                                              \
+        break;
+            MG_LR5_CASE(1, 2, 4) MG_LR5_CASE(1, 4, 4) MG_LR5_CASE(2, 4, 4) MG_LR5_CASE(1, 4, 8) MG_LR5_CASE(1, 8, 8) MG_LR5_CASE(2, 8, 8)
+            MG_LR5_CASE(1, 8, 4) MG_LR5_CASE(2, 8, 4) MG_LR5_CASE(1, 4, 2) MG_LR5_CASE(1, 8, 2)
+#undef MG_LR5_CASE
+#else
 #define MG_LR_CASE(R, B, S)                                                                                                                  \
     case R * 1000 + B * 100 + S:                                                                                                             \
         if constexpr (lr_used(TT, R * 1000 + B * 100 + S)) k_lr<TT, R, B, S><<<g, nt, 0, K.st>>>(W, m.rows, m.nb, lx.xh, lx.ssn, lx.un, y, ldy, segs); \
@@ -537,6 +563,7 @@ struct Engine {
         break;
             MG_LR_CASE(1, 2, 4) MG_LR_CASE(1, 4, 4) MG_LR_CASE(2, 4, 4) MG_LR_CASE(1, 4, 8) MG_LR_CASE(1, 8, 8) MG_LR_CASE(2, 8, 8)
 #undef MG_LR_CASE
+#endif
             default: throw std::runtime_error("mg: no k_lr<" + std::to_string(f.rl) + ", " + std::to_string(f.wpb) + ", " + std::to_string(f.ts) + ">");
         }
     }
@@ -557,7 +584,11 @@ struct Engine {
     // y: seg[kd] parts of T rows, T ldy floats apart; x may come in xseg parts itself (T stride apart)
     template <int STG>
     void lr(Card& K, Kind kd, const Mat& m, const float* x, int stride, int T, float* y, int ldy) {
+#if MG_P5000
+        k_lrprep5<STG, NBD, STG ? SG_GU : 1><<<T, 1024, 0, K.st>>>(x, stride, m.nb, K.lx, (size_t) T * stride);
+#else
         k_lrprep<STG, NBD, STG ? SG_GU : 1><<<T, 1024, 0, K.st>>>(x, stride, m.nb, K.lx, (size_t) T * stride);
+#endif
         lr_T(K, kd, m, K.lx, T, y, ldy);
     }
     // a window: T tokens at pos0 .. (embeddings in hemb), every row's logits and argmax. Each token's operations are its own whatever T
@@ -581,10 +612,17 @@ struct Engine {
             const dim3 g4(S, 4), g8(S, 8);
             float* part = K.apart;
             const float* q = K.qkvg + (size_t) a * QKVG;
+#if MG_P5000
+            if (n == 1) k_wattn5<1, 4><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+            else if (n == 2) k_wattn5<2, 4><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+            else if (n <= 4) k_wattn5<4, 2><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+            else k_wattn5<8, 2><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+#else
             if (n == 1) k_wattn<1, 4><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
             else if (n == 2) k_wattn<2, 4><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
             else if (n <= 4) k_wattn<4, 2><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
             else k_wattn<8, 2><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+#endif
             k_attn_comb<<<dim3(n, QHC), HD, 0, K.st>>>(part, S, q, QKVG, K.o + (size_t) a * QC, nullptr);
             a = b;
         }
@@ -593,9 +631,15 @@ struct Engine {
     void joinp(Card& K, int T, const float* pw, const float* wn) {
         const size_t ss = (size_t) T * N;
         const unsigned k = K.jk++;
+#if MG_P5000
+        if (xw == 4) k_joinp5<4, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
+        else if (xw == 2) k_joinp5<2, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
+        else k_joinp5<1, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
+#else
         if (xw == 4) k_joinp<4, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
         else if (xw == 2) k_joinp<2, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
         else k_joinp<1, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
+#endif
     }
     std::function<void(int)> before_window;   // the drafter: the committed rows still waiting into its context before they are overwritten
     int wfrow = 0;                            // the window's features go to rows wfrow .. of Card::wfeat (behind the waiting ones)
@@ -607,7 +651,11 @@ struct Engine {
         CK(cudaMemcpyAsync(K.xa, hemb, (size_t) T * N * 4, cudaMemcpyHostToDevice, K.st));
         k_rms_t<<<T, 1024, 0, K.st>>>(K.xa, nullptr, K.x, nullptr, N, EPS);
         k_rms_t<<<T, 1024, 0, K.st>>>(K.x, K.L[0].an, K.xa, nullptr, N, EPS);
+#if MG_P5000
+        k_lrprep5<0><<<T, 1024, 0, K.st>>>(K.xa, N, NBN, K.lx);
+#else
         k_lrprep<0><<<T, 1024, 0, K.st>>>(K.xa, N, NBN, K.lx);
+#endif
         for (int il = 0; il < NL; ++il) {
             Layer& L = K.L[(size_t) il];
             if (K.wfeat)   // the drafter's features (mg_draft.cuh)

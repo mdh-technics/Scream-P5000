@@ -30,7 +30,12 @@ struct Drafter {
     bool all = false;                                                 // every draft (the judge)
     // the plan: n drafts so that (tokens expected) x (what a token costs) - (the window's time) is largest. The chance of a draft from
     // its q (measured on 7,719 places of 20 replies, 22 Dec), a window's time per size and a token's time as running means of this process
+#if MG_P5000
+    // P5000: f32 k_lr5 windows (mg_p5000.cuh); 37.5 ms a one-token window, ~33 ms a token with drafts (tools/lrbench5.cu + engine runs)
+    double tw[WMAX + 1] = {0, 37.5, 38.5, 42.0, 45.0, 56.0, 68.0, 87.0, 105.0}, tok_ms = 32.7;
+#else
     double tw[WMAX + 1] = {0, 19.3, 21.1, 23.5, 27.1, 30.7, 33.5, 36, 38.5}, tok_ms = 11.0;
+#endif
     void window_time(int n, double s) {
         const double ms = s * 1e3;
         if (ms < 4 * tw[n]) {   // the sizes not seen move along a little (a deeper conversation: all of them take longer)
@@ -88,7 +93,11 @@ struct Drafter {
         f_exp *= 0.99, f_got *= 0.99;
         for (int i = 0; i < std::min(last_nd, stood + 1); ++i) f_exp += 1 - chance(lastq[(size_t) i]), f_got += i >= stood;
     }
+#if MG_P5000
+    double r_ms = 49.0, r_tok = 1.5;
+#else
     double r_ms = 33, r_tok = 3;
+#endif
     static float chance(float q) {   // how often a draft of confidence q stood when all before it did
         static const float x[] = {0.f, 0.17f, 0.256f, 0.352f, 0.451f, 0.549f, 0.649f, 0.752f, 0.842f, 0.912f, 0.956f, 0.982f, 0.995f, 1.f};
         static const float y[] = {0.f, 0.055f, 0.10f, 0.21f, 0.315f, 0.393f, 0.463f, 0.549f, 0.656f, 0.736f, 0.798f, 0.866f, 0.936f, 0.995f};
@@ -153,6 +162,9 @@ struct Drafter {
         deq_q4k_row(M.embd + (size_t) D2MASK * NBN * QB, NBN, m.data());
         CK(cudaMemcpy(d.maskrow, m.data(), N * 4, cudaMemcpyHostToDevice));
         d.lx.xh = (uint4*) dalloc(K, (size_t) WMAX * d.fc.nb * 32 * 16), d.lx.ssn = falloc(K, (size_t) WMAX * d.fc.nb * 8), d.lx.un = falloc(K, WMAX);
+#if MG_P5000
+        d.lx.xf = falloc(K, (size_t) WMAX * d.fc.nb * QK);
+#endif
         const size_t P = PIECE, W = WMAX;
         d.x = falloc(K, P * N), d.xn = falloc(K, P * N), d.cx = falloc(K, W * N), d.dyn = falloc(K, W * D2DYN), d.dynp = falloc(K, W * D2DYN * D2SEG);
         d.qkv = falloc(K, 6 * W * D2QKV), d.o = falloc(K, W * QC), d.gu = falloc(K, 6 * W * 2 * FFC), d.logits = falloc(K, W * VH);
@@ -210,7 +222,11 @@ struct Drafter {
     void inject_window(int c, int pos0, int n) {
         Card& K = M.cards[c];
         Dev& d = D[c];
+#if MG_P5000
+        k_lrprep5<0, D2FC / QK><<<n, 1024, 0, K.st>>>(K.wfeat, D2FC, d.fc.nb, d.lx);
+#else
         k_lrprep<0, D2FC / QK><<<n, 1024, 0, K.st>>>(K.wfeat, D2FC, d.fc.nb, d.lx);
+#endif
         E.lr_T(K, Engine::D2FCK, d.fc, d.lx, n, d.half, N / 2);
         k_d2_half<<<cdiv(n * N, 256), 256, 0, K.st>>>(d.half, n, c, K.part, E.seg[Engine::D2FCK], (size_t) n * (N / 2));
         joinp<1>(K, n, nullptr, nullptr, d.x, d.encn, d.xn);
@@ -293,7 +309,11 @@ struct Drafter {
         }
     }
     void hmvp(Card& K, const uint4* W, int rows, const float* x, int T, float* p) {   // p: D2SEG column parts
+#if MG_P5000
+        hmvT(T, [&](auto n) { k_d2_hmv5<decltype(n)::value><<<dim3(rows / 32, D2SEG), 32, 0, K.st>>>(W, rows, x, p); });
+#else
         hmvT(T, [&](auto n) { k_d2_hmv<decltype(n)::value><<<dim3(rows / 32, D2SEG), 32, 0, K.st>>>(W, rows, x, p); });
+#endif
     }
     void hmv(Card& K, const uint4* W, int rows, const float* x, int T, float* p, float* y) {
         hmvp(K, W, rows, x, T, p);
@@ -311,16 +331,29 @@ struct Drafter {
         for (int il = 0; il < D2L; ++il) {
             Lay& L = d.L[il];
             hmvp(K, L.pa, D2DYN, d.xn, R, d.dynp);
+#if MG_P5000
+            k_d2_convp5<<<R, 1024, 0, K.st>>>(d.xn, d.dynp, R, L.ab, d.dyn, K.lx);
+#else
             k_d2_convp<<<R, 1024, 0, K.st>>>(d.xn, d.dynp, R, L.ab, d.dyn, K.lx);
+#endif
             E.lr_T(K, Engine::QKV, L.qkv, K.lx, R, d.qkv, D2QKV);
             k_d2_heads<SG_QKV><<<dim3(D2H + D2KV, R), HD, 0, K.st>>>(d.qkv, D2QKV, D2H, L.qn, L.kn, P, THETA, L.K, L.V, (size_t) R * D2QKV);
+#if MG_P5000
+            if (R > 4) k_wattn5<8, 2, true><<<ag, WT, 0, K.st>>>(d.qkv, D2QKV, 0, R, L.K, L.V, D2RING, P, D2WIN, zb, 1, S, scale, d.ap, inj_lo);
+            else k_wattn5<4, 2, true><<<ag, WT, 0, K.st>>>(d.qkv, D2QKV, 0, R, L.K, L.V, D2RING, P, D2WIN, zb, 1, S, scale, d.ap, inj_lo);
+#else
             if (R > 4) k_wattn<8, 2, true><<<ag, WT, 0, K.st>>>(d.qkv, D2QKV, 0, R, L.K, L.V, D2RING, P, D2WIN, zb, 1, S, scale, d.ap, inj_lo);
             else k_wattn<4, 2, true><<<ag, WT, 0, K.st>>>(d.qkv, D2QKV, 0, R, L.K, L.V, D2RING, P, D2WIN, zb, 1, S, scale, d.ap, inj_lo);
+#endif
             k_attn_comb<<<dim3(R, D2H), HD, 0, K.st>>>(d.ap, S, nullptr, 0, d.o, nullptr);
             E.lr<0>(K, Engine::WO, L.o, d.o, QC, R, K.part, N);
             joinp<SG_O>(K, R, d.dyn, L.ab + 2 * N, d.x, L.fn, d.xn);
             hmvp(K, L.pf, D2DYN, d.xn, R, d.dynp);
+#if MG_P5000
+            k_d2_convp5<<<R, 1024, 0, K.st>>>(d.xn, d.dynp, R, L.fb, d.dyn, K.lx);
+#else
             k_d2_convp<<<R, 1024, 0, K.st>>>(d.xn, d.dynp, R, L.fb, d.dyn, K.lx);
+#endif
             E.lr_T(K, Engine::GU, L.gu, K.lx, R, d.gu, 2 * FFC);
             E.lr<1>(K, Engine::WD, L.fd, d.gu, 2 * FFC, R, K.part, N);
             joinp<SG_D>(K, R, d.dyn, L.fb + 2 * N, d.x, il + 1 < D2L ? d.L[il + 1].an : d.outn, d.xn);

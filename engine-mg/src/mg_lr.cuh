@@ -136,6 +136,9 @@ struct LrX {
     uint4* xh;    // [T][nb 32]
     float* ssn;   // [T][nb 8]
     float* un;    // [T]
+#if MG_P5000
+    float* xf;    // P5000 f32 path: [T][nb QK] (mg_p5000.cuh)
+#endif
 };
 template <int STG, int NBX = NBD, int NSEG = 1>   // NBX: the most superblocks a vector may have; NSEG column parts of x0, ss floats apart
 __global__ void __launch_bounds__(1024) k_lrprep(const float* __restrict__ x0, int stride, int nb, LrX P, size_t ss = 0) {

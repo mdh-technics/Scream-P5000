@@ -15,6 +15,9 @@
 #include "m5n_short.cuh"
 #include "m5n_rank.h"
 #include "m5n_win.cuh"
+#if M5N_P5000
+#include "m5n_p5000.cuh"
+#endif
 #include "m5n_wr3.cuh"
 #include "m5n_kv.cuh"
 #include "m5n_power.hpp"
@@ -1122,13 +1125,21 @@ struct Engine {
     // 2 R 4 / 512, 3 R 8 / 256, 4 R 2 / 512, 5 the fastest for each shape (bench/mb_mvs.cu, 125 W: a token's dense products on a card
     // 6.51 -> 5.8 ms; a window's: 2 tokens 10.1 -> 7.0, 3 13.0 -> 8.2, 4 16.3 -> 9.0; one token's output head and short rows stay on k_mv3q)
     // 6 (27 Dec night): k_mvTg, a grid that stays, where it is faster (bench/mb_mvg.cu, 125 W: a token -2.6 %, a window of 2, 3, 4 tokens -10, -11, -9 %)
+#if M5N_P5000
+    // P5000 (20 SMs): 7 is the tuned per-shape dispatch in m5n_p5000.cuh (bench/mb_mvg5.cu on sm_61, the same bits as k_mv3q / k_mvTs).
+    int mvs = 7;
+#else
     int mvs = 6;
+#endif
     int mv_grid = 2;   // blocks an SM of the standing grids (1 leaves room for the kernels beside them: the MoE blocks' router and experts)
     template <int T>
     bool mvs_run(const Mat16& m, const float* x, int ldx, float* y, int ldy, int act, int acc, cudaStream_t s) {
         const size_t sh = (size_t) 4 * T * m.cols;
         if (!mvs || sh > 49152) return false;
         auto g = [&](int r, int b) { return (m.rows + b / 32 * r - 1) / (b / 32 * r); };
+#if M5N_P5000
+        if (mvs == 7) return p5000::mvs<T>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc, s);
+#endif
         if (mvs == 6 && (T == 1 ? m.rows > 16384 || m.rows == GROWS_C || m.rows == FDC || (m.rows == FSC && m.cols == N) || (m.rows == N && m.cols == GZ_C)
                                 : m.rows >= 2048 && m.cols <= N)) {
             if (m.rows > 32768) k_mvTg<T, 1><<<112, 512, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);   // (the head: 1298 / 1416 / 1294 -> 1062 / 1108 / 1192 us)
@@ -1200,7 +1211,11 @@ struct Engine {
     }
     // the experts' kernels: M5N_DEC (0: f16 bits, 1: f32 bits), M5N_RPW_UP / M5N_RPW_DN (4, 8, 16); ny picks (P.km maps the grid's
     // rows to them) on stream s
+#if M5N_P5000
+    int dec = 2, rpw_up = 4, rpw_dn = 0;   // P5000: 4 rows a warp for the experts' up (73.0 vs 70.2 tok/s warm on sm_61; the same bits)
+#else
     int dec = 2, rpw_up = 8, rpw_dn = 0;   // (dec 2 since 21 Dec night: mx_dot_reg; rpw_dn 0: 4 rows a warp with dec 2, else 8)
+#endif
     // M5N_OVL=1 (19 Dec night): a MoE block's router, latent down and routed experts on a second stream, beside the mixer (they need
     // only the block's input); the experts whose halves are in VRAM start at once, the copied ones after their copies. The same
     // kernels and inputs: the same bits.

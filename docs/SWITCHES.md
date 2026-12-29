@@ -205,15 +205,22 @@ exact f32 remains the default.
 | `MG_GEMM` | sm_60: 4; sm_61: 2 | engine-mg reading tile. On sm_61 with the f32 path: 0 = 128 x 32, 1 = 64 x 32, 2 = 64 x 64 (default); on sm_60 (or with `MG_PF_F16=1`) the old 0..5 shapes. The three f32 tiles give bit-identical logits; on the P5000, 64 x 64 reads 3,635 tokens at 112-130 tok/s against 90-92 for 128 x 32 |
 | `MG_FA` | sm_60: 1; sm_61: 0 | engine-mg reading attention: 0 = f32 `k_attn_part<2>` + `k_attn_comb` (the sm_61 default), 1 = f16 `k_fa` (the sm_60 default; comparison only on sm_61) |
 | `MG_DOT`, `MG_MV_*` | f32 defaults on sm_61 | engine-mg mat-vec tiles and dot: sm_61 defaults 16,2,1 / 8,4,1 / 32,4,1 / 32,4,1 / 32,8,1 (f32 DT 1); `MG_DOT=2` selects the f16 `k_mv16` (slow on GP104) |
-| `M5N_PF_DP4A` | 0 (off) | engine-m5n P5000 build: the chunk's dense Q8_0 GEMMs (`k_m5n_q8_dp4a`) and MXFP4 experts (`k_m5n_moe_dp4a`, UP and DOWN, column or row layout) on int8 activations + DP4A; only when `M5N_PF_HALF=0` and `M5N_PF_GEMM=2`; `router16`/`iqb` stay f32. **Lossy**: relative rms 3.7e-3-4.3e-3; real-engine long reads +3.2 % / +7.7 % / +5.6 % (4,212 / 4,313 / 8,611 tokens: 680.2→702.0, 656.1→706.8, 696.1→735.0 tok/s), short prompts mixed, decode unchanged; some long-prompt reasoning text differs ([engine-m5n/README.md](../engine-m5n/README.md#quadro-p5000-16-gb-sm_61)) |
+| `MG_LR`, `MG_WATTN` | 1, 1 | engine-mg P5000 build: the window product uses the f32 `k_lr5` (`mg_p5000.cuh`, IL32 weights, fixed sum order independent of T/tile, q128 nibbles), window attention f32 `k_wattn5`, drafter f32 `k_d2_hmv5`/`k_d2_convp5`; 0 is the comparison fallback. Same bits across T=1..8 and window/tile configs; 18-token prompt bit-identical to `MG_LR=0 MG_WATTN=0` |
+| `M5N_MVS` | 6 (P5000 build: 7) | engine-m5n dense mat-vec dispatch: P5000 build 7 = per-shape sm_61 dispatch (`m5n_p5000.cuh`, `k_mvTs` for T=1 and the head, `k_mvTg` grids of 20/40 blocks for windows); the same bits |
+| `M5N_RPW_UP` | 8 (P5000 build: 4) | engine-m5n experts' UP rows a warp: P5000 build 4 = `k_exp_up2<2,4>` (+5.3 % warm with `M5N_MVS=7`); the same bits |
+| `M5N_PF_DP4A` | 0 (off) | engine-m5n P5000 build: the chunk's dense Q8_0 GEMMs (`k_m5n_q8_dp4a`) and MXFP4 experts (`k_m5n_moe_dp4a`, UP and DOWN, column or row layout) on int8 activations + DP4A; only when `M5N_PF_HALF=0` and `M5N_PF_GEMM=2`; `router16`/`iqb` stay f32. **Lossy**: relative rms 3.7e-3-4.3e-3; real-engine long reads +3.2 % / +7.7 % / +5.6 % on the 22 Dec build (4,212 / 4,313 / 8,611 tokens: 680.2→702.0, 656.1→706.8, 696.1→735.0 tok/s), short prompts mixed, decode unchanged; some long-prompt reasoning text differs ([engine-m5n/README.md](../engine-m5n/README.md#quadro-p5000-16-gb-sm_61)). On the 29 Dec build a 4,198-token smoke run was 585.7 tok/s against 625.8 f32, so it stays off |
 | `INK2_PF_DP4A` | 0 (off) | engine-inkling2 P5000 build: dense Q8S GEMMs (`L.cat`, `L.wo`) and Q8 / NVFP4 expert tiles on int8 activations + DP4A; `L.gate_inp`, conv/gate rows and `catm` stay f32, and the existing `INK2_DP4A=1` decode GEMV path is unchanged. **Lossy**: relative rms 5.3e-3-5.4e-3; long reads +28-31 % (32,358 tokens: 508.9→668.7 tok/s, 14,901: 553.5→709.9), fresh writing unchanged, 6/6 short prompts bit-identical; a 47k-token edit prompt read +24-30 % faster but produced a short refusal instead of the baseline edit ([INKLING2-P5000.md](INKLING2-P5000.md)) |
 
 engine-mg's sm_61 build sets `MG_ARCH=61` (`MG_F32=1`) at compile time; the sm_60 build's defaults and bits are unchanged.
 On the P5000 (full model, 22 Dec 2026): `MG_PF_F16=1` reads 18 tokens at 1.8 tok/s and `MG_DOT=2` writes at 3.0 tok/s (the
-1/64-rate f16 paths, comparison only); both give the same KL (0.00093) and tokens as the f32 defaults. `engine-mg/build.sh
---p5000` keeps `MG_SASSFIX=1` and patches 28 kernels (`k_fa`, `k_fa2`, `k_gemm3`, `k_gemm<DenseKT<true>>`, bank conflicts
-13,829 → 3,252); the f32/DP4A prompt kernels have no HFMA2 loops and need no patching, and the sm_60 tool/default is
-unchanged. The dense DP4A 64 x 256 tile kernels (main engine, m5n, inkling2) spill 16 B a thread (64 x 128 is 0 spills),
+1/64-rate f16 paths, comparison only); both give the same KL (0.00093) and tokens as the f32 defaults. With the 29 Dec
+P5000 paths: `mg` writes 27.6 tok/s without the drafter and 32.0 tok/s with it after the 18-token prompt, 51.3 tok/s
+with the drafter after 3,635 tokens (read ~136 tok/s); `m5n` writes 72.0–73.5 tok/s warm one token at a time, 77.3 /
+69.0 / 62.3 tok/s with MTP T=2/3/4, and reads 4,198 tokens at 670–676 tok/s and 33,584 at 694–708 tok/s; the logits and
+tokens are `cmp`-identical to the old defaults and to `MG_LR=0` as applicable. `engine-mg/build.sh --p5000` keeps
+`MG_SASSFIX=1` and patches 28 kernels (`k_fa`, `k_fa2`, `k_gemm3`, `k_gemm<DenseKT<true>>`, bank conflicts 13,829 →
+4,227); the f32/DP4A prompt kernels have no HFMA2 loops and need no patching, and the sm_60 tool/default is unchanged.
+Both sm_60 builds' SASS matches the previous commit (m5n byte-identical; mg differs only in `identifier` path lines). The dense DP4A 64 x 256 tile kernels (main engine, m5n, inkling2) spill 16 B a thread (64 x 128 is 0 spills),
 and the main prompt K-quant BN=96 DP4A kernels use 255 registers with 104 B stack/204-220 B spills for Q4_K/Q5_K (0-4 B
 for the other table types); the checks and timings above include those spills. Details:
 [engine-mg/README.md](../engine-mg/README.md#quadro-p5000-16-gb-sm_61),

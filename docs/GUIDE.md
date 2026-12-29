@@ -215,9 +215,14 @@ The other engines have P5000 builds and guides of their own: `q4e` ([Q4E.md](Q4E
 and `m5n` ([engine-m5n/README.md](../engine-m5n/README.md#quadro-p5000-16-gb-sm_61)), each built with its own `--p5000`.
 Full-model P5000 checks (22 Dec 2026): `mg` KL 0.00093 on 18 tokens and 0.00017 on the last 64 of 3,635 (64/64 top-1),
 23-26 tok/s writing and 112-130 tok/s reading 3,635 tokens; `m5n` KL 0.00027-0.00268 (151/152 code, 62/64 at 4,198
-tokens), 57.2 tok/s writing and 588 tok/s reading 4,198 tokens in chunks of 2,048. The opt-in DP4A prompt paths of
-`q4e`, `mg`, `m5n` and `ink2` are in [SWITCHES.md](SWITCHES.md#other-engines-p5000-switches) and the engines' guides;
-all default off and are lossy.
+tokens), 57.2 tok/s writing and 588 tok/s reading 4,198 tokens in chunks of 2,048. With the 29 Dec P5000 paths
+(`mg`: f32 `k_lr5` with q128 and the f32 window/drafter kernels; `m5n`: `M5N_MVS=7`, `M5N_RPW_UP=4`): `mg` writes 27.6
+tok/s without the drafter and 32.0 with it after the 18-token prompt, 51.3 tok/s with the drafter after 3,635 tokens
+(read ~136 tok/s), bit-identical to `MG_LR=0 MG_WATTN=0`; `m5n` writes 72.0-73.5 tok/s warm one token at a time
+(62.2 cold), 77.3 / 69.0 / 62.3 tok/s with MTP T=2/3/4, and reads 4,198 tokens at 670-676 tok/s and 33,584 at 694-708
+tok/s, with logits and tokens `cmp`-identical to the old defaults. The opt-in DP4A prompt paths of `q4e`, `mg`, `m5n`
+and `ink2` are in [SWITCHES.md](SWITCHES.md#other-engines-p5000-switches) and the engines' guides; all default off and
+are lossy.
 
 `ds4` ([engine-ds4/README.md](../engine-ds4/README.md)) and `hy41` ([engine-hy41/README.md](../engine-hy41/README.md))
 now also have `--p5000` builds: `engine-ds4/build.sh --p5000` (`MODEL=v41` for V4.1) and `engine-hy41/build.sh --p5000`

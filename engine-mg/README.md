@@ -286,6 +286,15 @@ defaults and bits are unchanged. GP104 runs FP16 arithmetic at 1/64 of f32, so t
 
 - **Decode (mat-vec):** `k_mv2` with the f32 dot DT 1 and the f32 tile defaults `16,2 / 8,4 / 32,4 / 32,4 / 32,8`
   (`MG_MV_*` still override). `MG_DOT=2` selects the f16 `k_mv16` for comparison (slow on GP104).
+- **Window product and drafter (`k_lr5`, `mg_p5000.cuh`):** under `#if MG_P5000`, the window product of Q4_K weights
+  runs the f32 `k_lr5` kernel with the IL32 weight layout and the column segments; `k_lrprep5` writes raw f32 vectors
+  into `P.xf` (`[T][nb][QK]`) and the raw 32-value sums into `P.ssn`. The nibble decoder is `q128` (`128+q`, the
+  `-128*sum(x)` folded into the min term of each 16-value block), and every sum has a fixed order independent of the
+  window size T, tile shape and superblock staging (a token gets the same bits alone and in a window; the q128 error
+  against f32 `k_mv2` is rel 5.4e-7, max 1.19e-6 before q128, slightly lower after it). All kinds and T use one tile
+  `{rl=1, wpb=8, ts=8}`; the window's residual join, f32 attention and the drafter's mat-vecs/convolution use
+  `k_joinp5`, `k_wattn5`, `k_d2_hmv5` and `k_d2_convp5`, and the drafter plans with P5000 window/token timings
+  (`tw`, `tok_ms`, `r_ms`, `r_tok`). `MG_LR=0` / `MG_WATTN=0` remain the comparison fallback.
 - **Reading attention:** the f32 `k_attn_part<2>` + `k_attn_comb` path is the default (`MG_FA=0`); `MG_FA=1` selects the
   f16 `k_fa` for comparison.
 - **Prompt product:** `k_gemm32` (`mg_pf.cuh`, from q4e's f32 prompt kernel): Q4_K weights decoded to f32 and f16 tokens
@@ -308,19 +317,20 @@ compile (`sm_60` and `sm_61`). `k_gemm32` (all three tiles, M=300, T=37) was che
 dequantization: max abs 2.6e-3 on sums of magnitude ~100 (f32 rounding); `k_mv2` DT 1 against DT 0 in `mvbench`:
 relative rms 1.8e-6-3.8e-6.
 
-**Full-model check (22 Dec 2026, two Quadro P5000 16 GB, 180 W a card).** Against llama.cpp on the CPU (current
-`muse-glimmer`, Q8_K activations, `tools/compare.py`):
+**Full-model checks (29 Dec 2026, two Quadro P5000 16 GB, 180 W a card).** With the f32 `k_lr5` path (`mg_p5000.cuh`):
 
-| Test | KL mean | Same top-1 |
-|---|---|---|
-| 18 tokens (`tools/prompts/en.txt`) | 0.00093 | 17/18 (one near tie) |
-| last 64 of 3,635 tokens (the 18-token prompt repeated) | 0.00017 | 64/64 |
-
-- Writing: 23-26 tok/s (32 tokens, short context and after the 3,635-token read). Reading 3,635 tokens in chunks of
-  1,024: 27.9-32.4 s = **112-130 tok/s** with the default 64 x 64 tile (128 x 32 was 90-92 tok/s, 64 x 32 91.5 tok/s).
-  `MG_GEMM=2` gives bit-identical logits to `MG_GEMM=0` at 3,635 tokens; all three tiles give the same KL and tokens on
-  18 tokens.
-- `--chunk 1` writes the same 32 tokens as chunks of 1,024.
+- Correctness: the 18-token prompt's 20 tokens are bit-identical to `MG_LR=0 MG_WATTN=0`; window sizes
+  `--win 1/2/3/4/8` give bit-identical logits; the chunk and window paths differ only by rounding, same top-1; the
+  `k_lr5` multi-config test over 80 T x tile combinations is bit-identical. The sm_60 build's SASS differs from the
+  previous commit only in the `identifier` path lines (no instruction differences).
+- Writing: 20 tokens after the 18-token prompt: **27.64 tok/s** (27.4 -> 31.95 tok/s with the drafter, 1.58 tokens a
+  round, 0.58 accepted). After the 3,635-token prompt (read 26.7 / 26.9 s = ~136 tok/s): **51.3 tok/s** with the
+  drafter (4.75 tokens a round, 3.75 accepted) against 26.8 tok/s without; window T=1 37.3 ms, T=2 41.2 ms, T=4
+  51.5 ms, T=8 110.1 ms (draft 14.4 ms).
+- The earlier 22 Dec check against llama.cpp on the CPU (`muse-glimmer`, Q8_K activations, `tools/compare.py`) gave KL
+  0.00093 / 17/18 top-1 on 18 tokens and KL 0.00017 / 64/64 on the last 64 of 3,635 tokens; reading 3,635 tokens in
+  chunks of 1,024 was 27.9-32.4 s (112-130 tok/s); `MG_GEMM=2` gave bit-identical logits to `MG_GEMM=0` at 3,635
+  tokens; `--chunk 1` wrote the same 32 tokens as chunks of 1,024.
 - Opt-in paths on the full model: `MG_PF_F16=1` 1.8 tok/s for the 18-token prompt (f16 HFMA2 on GP104), `MG_DOT=2`
   3.0 tok/s writing, `MG_FA=1` works; all three give the same KL 0.00093 and tokens as the defaults.
 
@@ -353,8 +363,8 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_D2_ROWS` | 0 | the drafter's block. 0: 4 or 8 rows as the text goes; 2-8: always this many (the last token and one draft less) |
 | `MG_D2_HOLD` | 48 | tokens of the first pause when drafts do not pay (0: drafts always). The replies are the same |
 | `MG_D2_QMIN` | 0 | 0: the planned number of drafts; above 0: drafts up to the first one with a confidence under it |
-| `MG_LR` | 1 | the interleaved rows and `k_lr`. 0: the 20 Dec kernels (ggml's row order, one token at a time, no drafter, no snapshots) |
-| `MG_WATTN` | 1 | the windows' f16 attention (0: `k_attn_part`) |
+| `MG_LR` | 1 | the interleaved rows and `k_lr` (P5000 build: the f32 `k_lr5` in `mg_p5000.cuh`). 0: the 20 Dec kernels (ggml's row order, one token at a time, no drafter, no snapshots) |
+| `MG_WATTN` | 1 | the windows' f16 attention (P5000 build: f32 `k_wattn5`); 0: `k_attn_part` |
 | `MG_XW` | 2 | floats a store of the windows' exchange (1: a count and a float) |
 | `MG_HALVES` | 1 | reading: a chunk in two halves on two streams, the same bits, +5 % |
 | `MG_PF3` | 4 | reading's product (sm_60; with `MG_PF_F16=1` on sm_61): 4 `k_gemm3`, 3 the same with the plain decoder everywhere, 0 `k_gemm` |
